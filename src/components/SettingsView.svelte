@@ -1,0 +1,333 @@
+<script>
+  import {
+    SlidersHorizontal,
+    Plus,
+    Trash2,
+    Terminal,
+    ShieldAlert,
+    CheckCircle2,
+    RefreshCw,
+  } from 'lucide-svelte';
+  import { callBackend } from '../lib/tauri.js';
+
+  let { settings, isAdmin = false, onSaveSettings, onRelaunchAdmin } = $props();
+
+  let newExclusion = $state('');
+  let dismRunning = $state(false);
+  let dismOutput = $state('');
+  let dismError = $state('');
+
+  function updateAge(hours) {
+    onSaveSettings({ ...settings, temp_min_age_hours: Number(hours) });
+  }
+
+  function addExclusion() {
+    const trimmed = newExclusion.trim();
+    if (!trimmed) return;
+    if (!settings.excluded_paths.includes(trimmed)) {
+      onSaveSettings({
+        ...settings,
+        excluded_paths: [...settings.excluded_paths, trimmed],
+      });
+    }
+    newExclusion = '';
+  }
+
+  function removeExclusion(path) {
+    onSaveSettings({
+      ...settings,
+      excluded_paths: settings.excluded_paths.filter((p) => p !== path),
+    });
+  }
+
+  async function triggerDism() {
+    dismRunning = true;
+    dismOutput = '';
+    dismError = '';
+    try {
+      const out = await callBackend('run_dism_cleanup');
+      dismOutput = out;
+    } catch (err) {
+      dismError = String(err);
+    } finally {
+      dismRunning = false;
+    }
+  }
+</script>
+
+<div class="settings-view">
+  <!-- Safety & Filtering -->
+  <section class="settings-card">
+    <div class="card-head">
+      <SlidersHorizontal size={17} />
+      <div>
+        <h3>Cleaning Safety &amp; Filters</h3>
+        <p>Control how temporary directories and UI defaults behave across all drives.</p>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div class="setting-info">
+        <strong>Temporary File Age Guard</strong>
+        <span>Skip recent files in User Temp and Windows Temp to protect active installers.</span>
+      </div>
+      <select
+        class="setting-select"
+        value={settings.temp_min_age_hours}
+        onchange={(e) => updateAge(e.target.value)}
+      >
+        <option value={0}>Clean all files (0 hours)</option>
+        <option value={24}>Older than 24 hours (Recommended)</option>
+        <option value={168}>Older than 7 days</option>
+      </select>
+    </div>
+  </section>
+
+  <!-- Exclusions -->
+  <section class="settings-card">
+    <div class="card-head">
+      <ShieldAlert size={17} />
+      <div>
+        <h3>Protected Folder Exclusions</h3>
+        <p>Paths added here are always skipped during both System Cleaner and Large File scans.</p>
+      </div>
+    </div>
+
+    <div class="exclusion-input-row">
+      <input
+        type="text"
+        bind:value={newExclusion}
+        placeholder="Paste folder path to exclude (e.g. C:\Users\Name\AppData\Local\Temp\MyApp)"
+        onkeydown={(e) => e.key === 'Enter' && addExclusion()}
+      />
+      <button type="button" class="btn btn-primary" onclick={addExclusion}>
+        <Plus size={14} />
+        <span>Add Exclusion</span>
+      </button>
+    </div>
+
+    {#if settings.excluded_paths.length === 0}
+      <p class="no-exclusions">No excluded paths configured.</p>
+    {:else}
+      <div class="exclusions-list">
+        {#each settings.excluded_paths as p}
+          <div class="excl-item">
+            <code>{p}</code>
+            <button type="button" class="remove-btn" onclick={() => removeExclusion(p)} title="Remove">
+              <Trash2 size={13} />
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </section>
+
+  <!-- Windows Component Store (DISM) -->
+  <section class="settings-card">
+    <div class="card-head">
+      <Terminal size={17} />
+      <div>
+        <h3>Windows Component Store Cleanup (WinSxS / DISM)</h3>
+        <p>
+          Runs <code>Dism.exe /Online /Cleanup-Image /StartComponentCleanup</code> to remove superseded Windows update backups (often frees 1–5 GB).
+        </p>
+      </div>
+    </div>
+
+    <div class="dism-actions">
+      {#if !isAdmin}
+        <button type="button" class="btn btn-amber" onclick={onRelaunchAdmin}>
+          <ShieldAlert size={15} />
+          <span>Restart as Administrator to Run DISM</span>
+        </button>
+      {:else}
+        <button type="button" class="btn btn-primary" disabled={dismRunning} onclick={triggerDism}>
+          {#if dismRunning}
+            <RefreshCw size={15} class="spin" />
+            <span>Running DISM Component Cleanup...</span>
+          {:else}
+            <Terminal size={15} />
+            <span>Run Component Store Cleanup</span>
+          {/if}
+        </button>
+      {/if}
+    </div>
+
+    {#if dismOutput}
+      <div class="dism-result success">
+        <CheckCircle2 size={15} />
+        <pre>{dismOutput}</pre>
+      </div>
+    {/if}
+
+    {#if dismError}
+      <div class="dism-result error">
+        <ShieldAlert size={15} />
+        <pre>{dismError}</pre>
+      </div>
+    {/if}
+  </section>
+</div>
+
+<style>
+  .settings-view {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .settings-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .card-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 11px;
+    color: var(--cyan);
+  }
+
+  .card-head h3 {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text-main);
+    margin-bottom: 2px;
+  }
+
+  .card-head p {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .setting-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    padding-top: 12px;
+    border-top: 1px solid rgba(255, 255, 255, 0.05);
+    flex-wrap: wrap;
+  }
+
+  .setting-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .setting-info strong {
+    font-size: 13px;
+  }
+
+  .setting-info span {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .setting-select {
+    background: var(--bg-base);
+    border: 1px solid var(--border);
+    color: var(--text-main);
+    border-radius: var(--radius-sm);
+    padding: 7px 10px;
+    font-size: 12.5px;
+    outline: none;
+  }
+
+  .exclusion-input-row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .exclusion-input-row input {
+    flex: 1;
+    min-width: 240px;
+    padding: 8px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-base);
+    color: var(--text-main);
+    font-size: 12.5px;
+    outline: none;
+  }
+
+  .no-exclusions {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .exclusions-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .excl-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: var(--bg-base);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 7px 10px;
+  }
+
+  .excl-item code {
+    font-family: Consolas, monospace;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    word-break: break-all;
+  }
+
+  .remove-btn {
+    background: none;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    display: flex;
+  }
+
+  .remove-btn:hover {
+    color: var(--rose);
+  }
+
+  .dism-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .dism-result {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+  }
+
+  .dism-result.success {
+    background: var(--emerald-soft);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    color: #6ee7b7;
+  }
+
+  .dism-result.error {
+    background: var(--rose-soft);
+    border: 1px solid rgba(244, 63, 94, 0.35);
+    color: #fda4af;
+  }
+
+  .dism-result pre {
+    font-family: Consolas, monospace;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+</style>
