@@ -7,8 +7,8 @@ mod tools;
 mod win_util;
 
 use analyzer::{
-    DuplicateScanResult, FolderSizeResult, LeftoversScanResult, SnapshotDiffResult,
-    SystemFootprintResult,
+    DuplicateScanResult, FolderSizeResult, InstalledAppEntry, LeftoversScanResult,
+    OrphanedAppFolder, SnapshotDiffResult, SystemFootprintResult,
 };
 use cleaner::{
     CleanResult, DriveInfo, LargeFileScanResult, ScanResultItem, SystemStatus,
@@ -16,10 +16,12 @@ use cleaner::{
 use config::{AppSettings, PersistedState};
 use monitor::{MonitorState, SystemTelemetry};
 use optimizer::{ProcessEntry, RamOptimizeResult, RamStatus, ServiceEntry, StartupAppEntry};
-use tools::{NetworkAdapterInfo, NetworkToolResult, ScheduledTaskEntry};
+use tools::{NetworkAdapterInfo, NetworkToolResult};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 pub struct CancelState {
     pub flag: Arc<AtomicBool>,
@@ -380,23 +382,36 @@ async fn run_ssd_trim(drive_letter: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn get_scheduled_tasks() -> Result<Vec<ScheduledTaskEntry>, String> {
-    tauri::async_runtime::spawn_blocking(tools::get_scheduled_tasks)
+async fn set_cleanup_schedule(enabled: bool, frequency: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || tools::set_cleanup_schedule(enabled, &frequency))
         .await
-        .map_err(|e| format!("Scheduled task query failed: {}", e))?
+        .map_err(|e| format!("Schedule update failed: {}", e))?
 }
 
 #[tauri::command]
-async fn set_scheduled_task_enabled(
-    task_path: String,
-    task_name: String,
-    enable: bool,
-) -> Result<String, String> {
+async fn get_installed_apps() -> Result<Vec<InstalledAppEntry>, String> {
+    tauri::async_runtime::spawn_blocking(analyzer::get_installed_apps)
+        .await
+        .map_err(|e| format!("Installed apps query failed: {}", e))
+}
+
+#[tauri::command]
+async fn uninstall_app_and_scan_leftovers(
+    uninstall_string: String,
+    app_name: String,
+    publisher: String,
+    install_location: String,
+) -> Result<Vec<OrphanedAppFolder>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        tools::set_scheduled_task_enabled(&task_path, &task_name, enable)
+        analyzer::uninstall_app_and_scan_leftovers(
+            &uninstall_string,
+            &app_name,
+            &publisher,
+            &install_location,
+        )
     })
     .await
-    .map_err(|e| format!("Scheduled task update failed: {}", e))?
+    .map_err(|e| format!("Uninstaller failed: {}", e))?
 }
 
 #[tauri::command]
@@ -413,14 +428,113 @@ async fn capture_and_compare_snapshot(drive_root: String) -> Result<SnapshotDiff
         .map_err(|e| format!("Snapshot failed: {}", e))?
 }
 
+fn run_silent_cleanup() {
+    let settings = config::load_state().settings;
+    let cancel_flag = AtomicBool::new(false);
+    let scan_results = cleaner::scan_all_rules_with_progress(&settings, &cancel_flag, |_| {});
+    let selected_ids: Vec<String> = scan_results
+        .into_iter()
+        .filter(|r| r.default_selected && r.total_bytes > 0)
+        .map(|r| r.id)
+        .collect();
+
+    if selected_ids.is_empty() {
+        return;
+    }
+
+    let result =
+        cleaner::clean_selected_rules_with_progress(&selected_ids, &settings, &cancel_flag, |_| {});
+    if result.files_removed > 0 || result.bytes_freed > 0 {
+        config::record_history_entry(
+            "Scheduled Auto-Clean",
+            result.files_removed,
+            result.files_skipped,
+            result.bytes_freed,
+            result.formatted_freed,
+            result.cleaned_items,
+        );
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args().any(|a| a == "--silent-clean") {
+        run_silent_cleanup();
+        return;
+    }
+
     tauri::Builder::default()
         .manage(CancelState {
             flag: Arc::new(AtomicBool::new(false)),
         })
         .manage(Arc::new(MonitorState::default()))
         .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let show_i = MenuItem::with_id(app, "show", "Open OxideClean", true, None::<&str>)?;
+            let clean_i = MenuItem::with_id(
+                app,
+                "quick_clean",
+                "Quick Clean (Safe Caches)",
+                true,
+                None::<&str>,
+            )?;
+            let ram_i = MenuItem::with_id(app, "optimize_ram", "Optimize RAM", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_i, &clean_i, &ram_i, &quit_i])?;
+
+            let mut tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("OxideClean — Windows Disk & RAM Optimizer")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "quick_clean" => {
+                        tauri::async_runtime::spawn_blocking(run_silent_cleanup);
+                    }
+                    "optimize_ram" => {
+                        tauri::async_runtime::spawn_blocking(optimizer::optimize_ram);
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if config::load_state().settings.minimize_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_drives_info,
             get_system_status,
@@ -434,6 +548,8 @@ pub fn run() {
             scan_folder_sizes,
             scan_duplicate_files,
             scan_leftovers,
+            get_installed_apps,
+            uninstall_app_and_scan_leftovers,
             delete_analyzed_paths,
             run_dism_cleanup,
             get_persisted_state,
@@ -452,8 +568,7 @@ pub fn run() {
             get_network_adapters,
             run_network_action,
             run_ssd_trim,
-            get_scheduled_tasks,
-            set_scheduled_task_enabled,
+            set_cleanup_schedule,
             get_system_footprint,
             capture_and_compare_snapshot
         ])

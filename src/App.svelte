@@ -46,6 +46,9 @@
       hide_empty_items: false,
       excluded_paths: [],
       large_file_min_mb: 100,
+      minimize_to_tray: false,
+      scheduled_clean_enabled: false,
+      scheduled_clean_frequency: 'WEEKLY',
     },
     history: [],
     total_bytes_freed_ever: 0,
@@ -479,6 +482,7 @@
           {largeScanProgress}
           {analyzerProgress}
           onFilesDeleted={handleLargeFilesDeleted}
+          onToast={showToast}
         />
       {:else}
         <SettingsHistoryView
@@ -746,6 +750,8 @@
   .workspace {
     flex: 1;
     min-width: 0;
+    min-height: 0;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
     height: 100%;
@@ -825,6 +831,7 @@
 
   .content-scroll {
     flex: 1;
+    min-width: 0;
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;

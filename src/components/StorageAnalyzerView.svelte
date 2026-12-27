@@ -13,6 +13,7 @@
     largeScanProgress = null,
     analyzerProgress = null,
     onFilesDeleted,
+    onToast,
   } = $props();
 
   const subMenus = [
@@ -39,22 +40,24 @@
   </div>
 
   {#if subTab === 'folders'}
-    <FolderAnalyzerView {drives} {analyzerProgress} />
+    <FolderAnalyzerView {drives} {analyzerProgress} {onToast} />
   {:else if subTab === 'large'}
     <LargeFilesView
       {drives}
       {defaultMinMb}
       {largeScanProgress}
       {onFilesDeleted}
+      {onToast}
     />
   {:else if subTab === 'duplicates'}
     <DuplicatesView
       {drives}
       {analyzerProgress}
       onDeleted={onFilesDeleted}
+      {onToast}
     />
   {:else}
-    <LeftoversView onDeleted={onFilesDeleted} />
+    <LeftoversView onDeleted={onFilesDeleted} {onToast} />
   {/if}
 </div>
 

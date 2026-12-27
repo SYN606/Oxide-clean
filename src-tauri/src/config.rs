@@ -3,6 +3,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+fn default_schedule_frequency() -> String {
+    "WEEKLY".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     /// Skip files in temp directories modified within this many hours (0 = clean all)
@@ -13,6 +17,15 @@ pub struct AppSettings {
     pub excluded_paths: Vec<String>,
     /// Minimum size in MB for the Large File Analyzer
     pub large_file_min_mb: u64,
+    /// Hide window to system tray instead of exiting when closed
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    /// Enable scheduled Windows Task Scheduler background cleanup
+    #[serde(default)]
+    pub scheduled_clean_enabled: bool,
+    /// Schedule frequency ("DAILY" or "WEEKLY")
+    #[serde(default = "default_schedule_frequency")]
+    pub scheduled_clean_frequency: String,
 }
 
 impl Default for AppSettings {
@@ -22,6 +35,9 @@ impl Default for AppSettings {
             hide_empty_items: false,
             excluded_paths: Vec::new(),
             large_file_min_mb: 100,
+            minimize_to_tray: false,
+            scheduled_clean_enabled: false,
+            scheduled_clean_frequency: default_schedule_frequency(),
         }
     }
 }
@@ -124,7 +140,9 @@ pub fn record_history_entry(
         state.history.truncate(100);
     }
 
-    let _ = save_state(&state);
+    if let Err(err) = save_state(&state) {
+        eprintln!("OxideClean: failed to persist history: {}", err);
+    }
     state
 }
 
@@ -139,6 +157,30 @@ pub fn save_drive_snapshot(snapshot: DriveSnapshot) -> Option<DriveSnapshot> {
         .cloned();
     state.snapshots.retain(|s| s.drive.to_lowercase() != key);
     state.snapshots.push(snapshot);
-    let _ = save_state(&state);
+    if let Err(err) = save_state(&state) {
+        eprintln!("OxideClean: failed to persist snapshot: {}", err);
+    }
     prev
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_app_settings_backward_compatible_deserialization() {
+        let legacy_json = r#"{
+            "temp_min_age_hours": 168,
+            "hide_empty_items": true,
+            "excluded_paths": ["C:\\Keep"],
+            "large_file_min_mb": 250
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).expect("legacy settings should parse");
+        assert_eq!(parsed.temp_min_age_hours, 168);
+        assert!(parsed.hide_empty_items);
+        assert_eq!(parsed.large_file_min_mb, 250);
+        assert!(!parsed.minimize_to_tray);
+        assert!(!parsed.scheduled_clean_enabled);
+        assert_eq!(parsed.scheduled_clean_frequency, "WEEKLY");
+    }
 }

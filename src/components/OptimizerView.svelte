@@ -17,14 +17,13 @@
     Layers,
     Wifi,
     HardDrive,
-    CalendarClock,
     Terminal,
   } from 'lucide-svelte';
   import { callBackend, formatBytes } from '../lib/tauri.js';
 
   let { isAdmin = false, drives = [], onToast, onRelaunchAdmin } = $props();
 
-  let subTab = $state('processes'); // 'processes' | 'startup' | 'services' | 'tasks' | 'network'
+  let subTab = $state('processes'); // 'processes' | 'startup' | 'services' | 'network'
   let ramStatus = $state(null);
   let lastOptimizeResult = $state(null);
   let isOptimizingRam = $state(false);
@@ -36,8 +35,14 @@
   let processes = $state([]);
   let startupApps = $state([]);
   let services = $state([]);
-  let scheduledTasks = $state([]);
   let networkAdapters = $state([]);
+  let hideVirtualAdapters = $state(true);
+
+  let visibleAdapters = $derived.by(() => {
+    const physical = networkAdapters.filter((n) => !n.is_virtual);
+    if (!hideVirtualAdapters || physical.length === 0) return networkAdapters;
+    return physical;
+  });
 
   let searchQuery = $state('');
   let serviceFilter = $state('curated');
@@ -115,20 +120,15 @@
       .slice(0, 180);
   });
 
-  let filteredTasks = $derived.by(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return scheduledTasks.filter(
-      (t) => !q || t.name.toLowerCase().includes(q) || t.path.toLowerCase().includes(q)
-    );
-  });
+  let procTick = 0;
 
-  async function refreshFast() {
+  async function refreshFast(includeProcesses = true) {
     if (isLoading) return;
     isLoading = true;
     try {
       const [ram, procs] = await Promise.all([
         callBackend('get_ram_status'),
-        callBackend('get_running_processes'),
+        includeProcesses ? callBackend('get_running_processes') : Promise.resolve(null),
       ]);
       if (ram) ramStatus = ram;
       if (procs) processes = procs;
@@ -147,9 +147,6 @@
       } else if (tab === 'services') {
         const res = await callBackend('get_services_list');
         if (res) services = res;
-      } else if (tab === 'tasks') {
-        const res = await callBackend('get_scheduled_tasks').catch(() => []);
-        if (res) scheduledTasks = res;
       } else if (tab === 'network') {
         const res = await callBackend('get_network_adapters').catch(() => []);
         if (res) networkAdapters = res;
@@ -251,21 +248,6 @@
     }
   }
 
-  async function handleToggleTask(task) {
-    const enable = task.state === 'Disabled';
-    try {
-      await callBackend('set_scheduled_task_enabled', {
-        taskPath: task.path,
-        taskName: task.name,
-        enable,
-      });
-      onToast?.('success', `Task '${task.name}' ${enable ? 'enabled' : 'disabled'}`);
-      scheduledTasks = await callBackend('get_scheduled_tasks');
-    } catch (err) {
-      onToast?.('error', String(err));
-    }
-  }
-
   async function triggerNetworkTool(action, label) {
     toolRunning = true;
     toolOutput = `Running ${label}...`;
@@ -300,10 +282,11 @@
   }
 
   onMount(() => {
-    refreshFast();
+    refreshFast(true);
     const timer = setInterval(() => {
-      if (livePolling && subTab === 'processes') {
-        refreshFast();
+      if (livePolling && subTab === 'processes' && !document.hidden) {
+        procTick++;
+        refreshFast(procTick % 2 === 0);
       }
     }, 1000);
     return () => clearInterval(timer);
@@ -414,14 +397,6 @@
       </button>
       <button
         type="button"
-        class="subtab-btn {subTab === 'tasks' ? 'active' : ''}"
-        onclick={() => selectSubTab('tasks')}
-      >
-        <CalendarClock size={14} />
-        <span>Tasks{loadedTabs.has('tasks') ? ` (${scheduledTasks.length})` : ''}</span>
-      </button>
-      <button
-        type="button"
         class="subtab-btn {subTab === 'network' ? 'active' : ''}"
         onclick={() => selectSubTab('network')}
       >
@@ -457,9 +432,9 @@
         <thead>
           <tr>
             <th>Application</th>
-            <th style="width: 110px;">{groupByApp ? 'Instances' : 'PID'}</th>
-            <th style="width: 210px;">RAM Usage</th>
-            <th style="width: 165px; text-align: right;">Actions</th>
+            <th class="col-instances" style="width: 110px;">{groupByApp ? 'Instances' : 'PID'}</th>
+            <th class="col-ram" style="width: 210px;">RAM Usage</th>
+            <th class="col-actions" style="width: 165px; text-align: right;">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -476,7 +451,7 @@
                   {/if}
                 </div>
               </td>
-              <td class="mono-dim">
+              <td class="mono-dim col-instances">
                 {groupByApp ? `${row.pids.length} proc${row.pids.length > 1 ? 's' : ''}` : row.pids[0]}
               </td>
               <td>
@@ -655,40 +630,6 @@
       </div>
     </div>
 
-  <!-- Scheduled Tasks -->
-  {:else if subTab === 'tasks'}
-    <div class="table-panel">
-      {#if filteredTasks.length === 0}
-        <p class="empty-msg">No third-party Windows Scheduled Tasks found.</p>
-      {:else}
-        <div class="startup-list">
-          {#each filteredTasks as task (task.path + task.name)}
-            <div class="startup-row">
-              <div class="startup-info">
-                <div class="startup-top">
-                  <strong>{task.name}</strong>
-                  <span class="scope-badge">{task.path}</span>
-                  <span class="state-badge {task.state === 'Disabled' ? 'stop' : 'run'}">
-                    {task.state}
-                  </span>
-                </div>
-              </div>
-              <button
-                type="button"
-                class="btn btn-sm {task.state === 'Disabled' ? 'btn-ghost' : 'btn-primary'}"
-                disabled={!isAdmin}
-                onclick={() => handleToggleTask(task)}
-                title={isAdmin ? 'Toggle scheduled task' : 'Requires Administrator'}
-              >
-                <Power size={12} />
-                <span>{task.state === 'Disabled' ? 'Enable' : 'Disable'}</span>
-              </button>
-            </div>
-          {/each}
-        </div>
-      {/if}
-    </div>
-
   <!-- Network & Disk Tools (Balanced 2-Row Layout) -->
   {:else}
     <div class="net-disk-layout">
@@ -698,7 +639,7 @@
             <Wifi size={17} class="text-cyan" />
             <div>
               <h4>Network &amp; DNS Repair</h4>
-              <p>Flush DNS cache, renew DHCP leases, or reset Winsock / TCP/IP.</p>
+              <p>Flush DNS cache, test latency, renew DHCP leases, or reset Winsock / TCP/IP.</p>
             </div>
           </div>
           <div class="tool-btns">
@@ -709,6 +650,14 @@
               onclick={() => triggerNetworkTool('flush_dns', 'Flush DNS Cache')}
             >
               Flush DNS
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              disabled={toolRunning}
+              onclick={() => triggerNetworkTool('test_connectivity', 'DNS & Latency Ping Test')}
+            >
+              Test Ping
             </button>
             <button
               type="button"
@@ -781,24 +730,43 @@
 
       {#if networkAdapters.length > 0}
         <section class="tool-card">
-          <div class="tool-head">
-            <Wifi size={16} class="text-blue" />
-            <div>
-              <h4>Active Network Adapters ({networkAdapters.length})</h4>
-              <p>Live IPv4, Gateway, and DNS configuration for connected interfaces.</p>
+          <div class="tool-head net-head-row">
+            <div class="net-head-left">
+              <Wifi size={16} class="text-blue" />
+              <div>
+                <h4>Active Network Adapters ({visibleAdapters.length}/{networkAdapters.length})</h4>
+                <p>Live IPv4, Gateway, DNS, and link speed for connected interfaces.</p>
+              </div>
             </div>
+            {#if networkAdapters.some((n) => n.is_virtual) && networkAdapters.some((n) => !n.is_virtual)}
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                onclick={() => (hideVirtualAdapters = !hideVirtualAdapters)}
+              >
+                <span>{hideVirtualAdapters ? 'Show Virtual' : 'Hide Virtual'}</span>
+              </button>
+            {/if}
           </div>
           <div class="adapters-grid">
-            {#each networkAdapters as nic (nic.name + nic.mac)}
-              <div class="nic-box">
+            {#each visibleAdapters as nic (nic.name + nic.mac)}
+              <div class="nic-box {nic.is_virtual ? 'virtual' : 'primary'}">
                 <div class="nic-top">
-                  <strong>{nic.name}</strong>
-                  <span class="scope-badge">{nic.mac}</span>
+                  <div class="nic-title-wrap">
+                    <strong>{nic.name}</strong>
+                    <span class="state-badge {nic.is_virtual ? 'stop' : 'run'}">
+                      {nic.is_virtual ? 'Virtual' : 'Primary'}
+                    </span>
+                  </div>
+                  <span class="scope-badge mac-badge">{nic.mac}</span>
                 </div>
                 <div class="nic-grid">
                   <span>IPv4: <strong>{nic.ipv4}</strong></span>
                   <span>Gateway: <strong>{nic.gateway}</strong></span>
                   <span>DNS: <strong>{nic.dns_servers}</strong></span>
+                  {#if nic.link_speed && nic.link_speed !== '-'}
+                    <span>Link Speed: <strong>{nic.link_speed}</strong></span>
+                  {/if}
                 </div>
               </div>
             {/each}
@@ -814,6 +782,9 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+    height: 100%;
+    min-height: 0;
+    min-width: 0;
   }
 
   .memory-dashboard {
@@ -1050,7 +1021,9 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
     overflow: auto;
-    max-height: clamp(240px, 50vh, 640px);
+    flex: 1;
+    min-height: 220px;
+    max-height: calc(100vh - 305px);
   }
 
   .data-table {
@@ -1383,5 +1356,82 @@
     text-align: center;
     color: var(--text-muted);
     font-size: 13px;
+  }
+
+  .net-head-row {
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+
+  .net-head-left {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .nic-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .mac-badge {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .nic-box.primary {
+    border-color: rgba(59, 130, 246, 0.35);
+  }
+
+  .table-panel {
+    overflow-x: auto;
+  }
+
+  @media (max-width: 860px) {
+    .memory-dashboard {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .mem-gauge-block,
+    .mem-actions-block {
+      min-width: 0;
+    }
+
+    .mem-track {
+      display: none;
+    }
+
+    .col-ram {
+      width: 110px !important;
+    }
+
+    .col-actions {
+      width: 130px !important;
+    }
+
+    .table-panel {
+      max-height: calc(100vh - 360px);
+    }
+  }
+
+  @media (max-width: 620px) {
+    .col-instances {
+      display: none;
+    }
+
+    .data-table th,
+    .data-table td {
+      padding: 8px 10px;
+    }
+
+    .tools-grid,
+    .adapters-grid {
+      grid-template-columns: 1fr;
+    }
   }
 </style>

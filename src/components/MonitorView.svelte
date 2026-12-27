@@ -7,8 +7,6 @@
     Clock,
     Monitor,
     RefreshCw,
-    Pause,
-    Play,
     ShieldAlert,
     Zap,
     Server,
@@ -25,7 +23,6 @@
   let cpuHistory = $state([]);
   let ramHistory = $state([]);
   let gpuTempHistory = $state([]);
-  let livePolling = $state(true);
   let isFetching = $state(false);
   let tickCount = 0;
 
@@ -93,7 +90,7 @@
   onMount(() => {
     pollOnce();
     const timer = setInterval(() => {
-      if (livePolling) pollOnce();
+      if (!document.hidden) pollOnce();
     }, 1000);
     return () => clearInterval(timer);
   });
@@ -103,32 +100,19 @@
   <!-- Top Control Bar -->
   <div class="top-strip">
     <div class="strip-left">
-      <span class="live-dot {livePolling ? 'active' : ''}"></span>
+      <span class="live-dot active"></span>
       <div>
         <strong>Real-Time Hardware &amp; Thermal Telemetry</strong>
-        <span>Sampling every 1 second while active</span>
+        <span>Auto-sampling every 1 second while active</span>
       </div>
     </div>
 
-    <div class="strip-actions">
-      <button
-        type="button"
-        class="btn btn-ghost btn-sm"
-        onclick={() => (livePolling = !livePolling)}
-      >
-        {#if livePolling}
-          <Pause size={13} />
-          <span>Pause (1s)</span>
-        {:else}
-          <Play size={13} />
-          <span>Resume (1s)</span>
-        {/if}
-      </button>
-      <button type="button" class="btn btn-primary btn-sm" disabled={isFetching} onclick={pollOnce}>
-        <RefreshCw size={13} class={isFetching ? 'spin' : ''} />
-        <span>Sample</span>
-      </button>
-    </div>
+    {#if telemetry}
+      <div class="uptime-mini">
+        <Clock size={12} />
+        <span>Uptime: <strong>{telemetry.uptime_formatted}</strong></span>
+      </div>
+    {/if}
   </div>
 
   {#if telemetry}
@@ -187,23 +171,21 @@
 
       <div class="kpi-card">
         <div class="kpi-top">
-          <span class="kpi-label">ACPI Thermal / Uptime</span>
+          <span class="kpi-label">System / Sensor Temp</span>
           <Thermometer size={16} class="text-emerald" />
         </div>
         {#if telemetry.thermal_zones.length > 0}
-          {@const mainZone = telemetry.thermal_zones[0]}
+          {@const mainZone = telemetry.thermal_zones.reduce((best, z) => (z.temp_c > best.temp_c ? z : best), telemetry.thermal_zones[0])}
           {@const lvl = tempLevel(mainZone.temp_c)}
           <div class="kpi-val-row">
             <strong class="kpi-val">{mainZone.temp_c.toFixed(1)}°C</strong>
             <span class="temp-pill {lvl.cls}">{lvl.label}</span>
           </div>
+          <span class="kpi-sub">{mainZone.name} · {mainZone.source}</span>
         {:else}
           <strong class="kpi-val">{telemetry.uptime_formatted}</strong>
+          <span class="kpi-sub">System Uptime</span>
         {/if}
-        <div class="uptime-mini">
-          <Clock size={12} />
-          <span>Uptime: <strong>{telemetry.uptime_formatted}</strong></span>
-        </div>
       </div>
 
       <div class="kpi-card">

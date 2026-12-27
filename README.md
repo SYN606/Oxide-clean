@@ -1,44 +1,62 @@
-# OxideClean — Universal Windows Disk & Cache Cleaner
+# OxideClean v1.5.0 — Universal Windows Disk & System Optimizer
 
-**OxideClean** is a lightweight, responsive Windows disk cleaning & storage utility built with **Rust**, **Tauri v2**, **Svelte 5**, and **Lucide Icons**, cross-compiled for Windows (`x86_64-pc-windows-gnu`) from WSL.
+**OxideClean** is a fast, lightweight Windows disk cleaner, storage analyzer, and system optimizer built with **Rust**, **Tauri v2**, **Svelte 5**, and **Lucide Icons**, cross-compiled for Windows (`x86_64-pc-windows-gnu`) from WSL.
 
 ---
 
 ## Key Features
 
-- **Multi-Threaded Rust Engine:** Concurrent directory scanning with live progress events (`scan-progress`, `clean-progress`, `large-scan-progress`) and instant cancellation (`AtomicBool`).
-- **Universal Windows Compatibility:** Dynamically resolves `%TEMP%`, `%TMP%`, `%LOCALAPPDATA%`, `%APPDATA%`, `%PROGRAMDATA%`, `%SYSTEMROOT%`, and `%USERPROFILE%`, discovers multi-profile browser directories, and detects `*-updater` folders on any Windows 10/11 PC.
-- **Native Win32 Integration:**
-  - **All Fixed Drives:** Queries `GetLogicalDrives`, `GetDriveTypeW`, and `GetDiskFreeSpaceExW` (`kernel32`) for live storage monitoring across every local drive.
-  - **Recycle Bin:** Queries and empties the Windows Recycle Bin (`SHQueryRecycleBinW` / `SHEmptyRecycleBinW`).
-  - **Administrator Elevation:** Detects privilege level (`IsUserAnAdmin`) and offers one-click **Restart as Administrator** (`ShellExecuteW` `"runas"`).
-  - **Running Process Detection:** Detects open browsers/apps (`CreateToolhelp32Snapshot`) and lets you close them directly from a card before cleaning locked caches.
-  - **DISM Component Store Cleanup:** Built-in trigger for `Dism.exe /Online /Cleanup-Image /StartComponentCleanup`.
-- **Large File Finder:** Scan any local drive or folder for oversized files (`50 MB`–`1 GB+`) and safely move them to the Recycle Bin (`SHFileOperationW`) or permanently delete them.
-- **Safety Controls & History:** Configurable Temp file age filter (`0h` / `24h` / `7d`), custom folder exclusions, and persistent cleanup history stored in `%APPDATA%\OxideClean\state.json`.
+- **Grouped System & App Cleaner:**
+  - Multi-threaded scanning with live progress events (`scan-progress`, `clean-progress`) and instant cancellation (`AtomicBool`).
+  - Rules organized into collapsible category sections (**Browsers**, **System & Windows**, **Apps & Games**, **Dev Tools**) with a collapsed `Nothing found (0 B)` section.
+  - Opt-in browser privacy rules (**Cookies & Site Storage**, **History & Session Tabs**) that preserve bookmarks and saved passwords.
+- **Automatic Admin Elevation & System Tray:**
+  - Release builds embed a Windows UAC `requireAdministrator` manifest for full access to protected system caches, services, SSD TRIM, and kernel memory lists.
+  - System tray icon with **Open OxideClean**, **Quick Clean (Safe Caches)**, **Optimize RAM**, and **Quit**, plus **Minimize to Tray** and **Scheduled Background Cleanup** (`--silent-clean` via Windows Task Scheduler).
+- **Storage Analyzer Suite:**
+  - **Folder Analyzer & Visual Treemap:** Interactive proportional treemap, drill-down folder sizing (`jwalk`), **Snapshot & Diff**, and **System Footprint** (including DISM WinSxS cleanup).
+  - **Large File Finder:** Scan any drive or directory for oversized files (`50 MB`–`1 GB+`) and move to Recycle Bin or permanently delete.
+  - **Duplicate File Finder:** Size + partial-hash + full-hash deduplication.
+  - **App Leftovers & Uninstaller Sweep:** Cross-checks Windows Uninstall registry against `AppData`/`ProgramData` and launches an app's official uninstaller followed by an instant leftover sweep.
+- **RAM, Services & Network/Disk Optimizer:**
+  - Parallel working-set trimming (`SeDebugPrivilege`) + kernel memory list flushing (`NtSetSystemInformation`).
+  - Responsive **Running Apps** manager, **Startup Apps**, **Windows Services**, **Network & DNS Repair** (including `Flush DNS`, `Test Ping`, `Renew IP`, `Clear ARP`, `Reset Winsock`, `Reset TCP/IP`), active adapter inspection (with physical-first sorting & virtual adapter toggle), and **SSD Re-TRIM**.
+- **Live Hardware & Thermal Monitor:**
+  - Real-time 1-second telemetry for CPU load, RAM usage, NVIDIA NVML GPU thermals & VRAM, Storage SMART / NVMe drive temperatures, LibreHardwareMonitor/OpenHardwareMonitor WMI sensors, network I/O, and top memory consumers.
+- **Safety Controls & History:**
+  - Configurable temp file age guard (`0h` / `24h` / `7d`), custom path exclusions, and persistent cleanup history in `%APPDATA%\OxideClean\state.json`.
 
 ---
 
 ## Project Structure
 
-```
+```text
 Disk-Cleaner/
 ├── index.html               # Vite entry HTML
 ├── vite.config.js           # Vite + Svelte configuration (outputs to dist-ui/)
-├── installer.nsi            # NSIS Windows installer script
-├── src/                     # Svelte 5 Frontend (Icon-only UI via lucide-svelte)
+├── installer.nsi            # NSIS Windows installer script (v1.5.0)
+├── LICENSE                  # Apache License 2.0
+├── README.md                # Project documentation
+├── RELEASE_NOTES.md         # Release notes
+├── src/                     # Svelte 5 Frontend
 │   ├── App.svelte           # Responsive sidebar layout, drive monitor & router
 │   ├── app.css              # Theme tokens & shared styles
 │   ├── main.js              # Svelte mount entry
 │   ├── lib/tauri.js         # Tauri IPC & event listener wrapper
-│   └── components/          # CleanerView, LargeFilesView, HistoryView, SettingsView, ConfirmModal
+│   └── components/          # Cleaner, StorageAnalyzer, Optimizer, Monitor, Settings/History views
 ├── src-tauri/               # Native Rust Backend
 │   ├── src/
 │   │   ├── main.rs          # Windows GUI entry point
-│   │   ├── lib.rs           # Async Tauri commands & event emission
-│   │   ├── cleaner.rs       # Universal cleaner rules, Win32 FFI, large file scanner & tests
-│   │   └── config.rs        # Persistent settings & cleanup history state
-│   └── icons/               # Custom OxideClean PNG & ICO assets
+│   │   ├── lib.rs           # Async Tauri commands, system tray & --silent-clean
+│   │   ├── cleaner.rs       # Universal & opt-in cleaner rules, Win32 FFI & tests
+│   │   ├── analyzer.rs      # Folder/treemap, large files, duplicates, leftovers & uninstaller
+│   │   ├── optimizer.rs     # Parallel RAM trim, processes, startup & services
+│   │   ├── monitor.rs       # Real-time CPU/RAM/GPU/thermal telemetry
+│   │   ├── tools.rs         # Network tools, SSD TRIM & scheduled cleanup
+│   │   ├── config.rs        # Persistent settings, snapshots & cleanup history
+│   │   └── win_util.rs      # Shared Win32 privilege, registry & memory helpers
+│   ├── build.rs             # Release-profile UAC requireAdministrator manifest
+│   └── icons/               # OxideClean PNG & ICO assets
 └── dist/                    # Portable executable + NSIS installer output
 ```
 
@@ -53,9 +71,16 @@ bun run build
 # 2. Run Rust unit tests (Windows target via WSL interop)
 cd src-tauri && cargo test --lib --target x86_64-pc-windows-gnu
 
-# 3. Compile optimized Windows release binary
-cd src-tauri && cargo build --release --target x86_64-pc-windows-gnu
+# 3. Compile optimized Windows release binary with embedded UI
+cd src-tauri && cargo build --release --target x86_64-pc-windows-gnu --features tauri/custom-protocol
 
-# 4. Build NSIS Windows installer (dist/OxideClean-Setup.exe)
-makensis installer.nsi
+# 4. Copy release binary and build NSIS Windows installer (dist/OxideClean-Setup.exe)
+cp -f target/x86_64-pc-windows-gnu/release/oxide-clean.exe ../dist/oxide-clean.exe
+cd .. && makensis installer.nsi
 ```
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

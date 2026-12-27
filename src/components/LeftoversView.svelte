@@ -8,12 +8,14 @@
     ShieldCheck,
     AlertTriangle,
     Folder,
+    Search,
   } from 'lucide-svelte';
   import { callBackend, formatBytes, formatDate } from '../lib/tauri.js';
   import ConfirmModal from './ConfirmModal.svelte';
 
-  let { onDeleted } = $props();
+  let { onDeleted, onToast } = $props();
 
+  let activeMode = $state('leftovers'); // 'leftovers' | 'uninstaller'
   let staleDays = $state(30);
   let isScanning = $state(false);
   let isDeleting = $state(false);
@@ -21,17 +23,84 @@
   let selectedPaths = $state(new Set());
   let confirmMode = $state(null);
 
+  let installedApps = $state([]);
+  let appsLoaded = $state(false);
+  let loadingApps = $state(false);
+  let appQuery = $state('');
+  let uninstallingAppId = $state('');
+  let sweepResults = $state([]);
+  let sweepAppName = $state('');
+  let uninstallError = $state('');
+
+  let filteredApps = $derived.by(() => {
+    const q = appQuery.trim().toLowerCase();
+    return installedApps.filter(
+      (a) =>
+        !q ||
+        a.name.toLowerCase().includes(q) ||
+        a.publisher.toLowerCase().includes(q)
+    );
+  });
+
   let selectedBytes = $derived.by(() => {
-    if (!result) return 0;
     let total = 0;
-    for (const f of result.orphaned_folders) {
-      if (selectedPaths.has(f.path)) total += f.size_bytes;
+    if (result) {
+      for (const f of result.orphaned_folders) {
+        if (selectedPaths.has(f.path)) total += f.size_bytes;
+      }
+      for (const d of result.stale_downloads) {
+        if (selectedPaths.has(d.path)) total += d.size_bytes;
+      }
     }
-    for (const d of result.stale_downloads) {
-      if (selectedPaths.has(d.path)) total += d.size_bytes;
+    for (const f of sweepResults) {
+      if (selectedPaths.has(f.path)) total += f.size_bytes;
     }
     return total;
   });
+
+  async function loadInstalledApps(force = false) {
+    if (loadingApps || (appsLoaded && !force)) return;
+    loadingApps = true;
+    try {
+      installedApps = (await callBackend('get_installed_apps')) || [];
+      appsLoaded = true;
+    } catch (err) {
+      onToast?.('error', `Failed to load installed apps: ${err}`);
+    } finally {
+      loadingApps = false;
+    }
+  }
+
+  function switchMode(mode) {
+    activeMode = mode;
+    selectedPaths = new Set();
+    if (mode === 'uninstaller') {
+      loadInstalledApps();
+    }
+  }
+
+  async function handleUninstallAndSweep(app) {
+    if (uninstallingAppId) return;
+    uninstallingAppId = app.id;
+    uninstallError = '';
+    sweepResults = [];
+    sweepAppName = app.name;
+    selectedPaths = new Set();
+    try {
+      const leftovers = await callBackend('uninstall_app_and_scan_leftovers', {
+        uninstallString: app.uninstall_string,
+        appName: app.name,
+        publisher: app.publisher,
+        installLocation: app.install_location,
+      });
+      sweepResults = leftovers || [];
+      await loadInstalledApps(true);
+    } catch (err) {
+      uninstallError = String(err);
+    } finally {
+      uninstallingAppId = '';
+    }
+  }
 
   async function startScan() {
     if (isScanning) return;
@@ -39,6 +108,8 @@
     selectedPaths = new Set();
     try {
       result = await callBackend('scan_leftovers', { staleDays: Number(staleDays) || 30 });
+    } catch (err) {
+      onToast?.('error', `Leftover scan failed: ${err}`);
     } finally {
       isScanning = false;
     }
@@ -64,7 +135,14 @@
         label: permanent ? 'App Leftovers (Permanent)' : 'App Leftovers (Recycled)',
       });
       onDeleted?.(res);
-      await startScan();
+      if (activeMode === 'uninstaller') {
+        sweepResults = sweepResults.filter((f) => !targets.includes(f.path));
+        selectedPaths = new Set();
+      } else {
+        await startScan();
+      }
+    } catch (err) {
+      onToast?.('error', `Delete failed: ${err}`);
     } finally {
       isDeleting = false;
     }
@@ -72,6 +150,26 @@
 </script>
 
 <div class="leftovers-view">
+  <div class="mode-tabs">
+    <button
+      type="button"
+      class="mode-btn {activeMode === 'leftovers' ? 'active' : ''}"
+      onclick={() => switchMode('leftovers')}
+    >
+      <PackageX size={14} />
+      <span>Orphaned Leftovers</span>
+    </button>
+    <button
+      type="button"
+      class="mode-btn {activeMode === 'uninstaller' ? 'active' : ''}"
+      onclick={() => switchMode('uninstaller')}
+    >
+      <Trash2 size={14} />
+      <span>App Uninstaller &amp; Sweep{appsLoaded ? ` (${installedApps.length})` : ''}</span>
+    </button>
+  </div>
+
+  {#if activeMode === 'leftovers'}
   <div class="controls-card">
     <div class="controls-copy">
       <PackageX size={18} class="text-cyan" />
@@ -207,6 +305,132 @@
       {/if}
     </section>
   {/if}
+  {:else}
+    <div class="controls-card">
+      <div class="controls-copy">
+        <Trash2 size={18} class="text-cyan" />
+        <div>
+          <strong>App Uninstaller &amp; Instant Leftover Sweep</strong>
+          <p>
+            Run an app's official Windows uninstaller, then automatically scan AppData, ProgramData, and its install folder for leftover files.
+          </p>
+        </div>
+      </div>
+
+      <div class="controls-actions">
+        <div class="app-search-box">
+          <Search size={14} class="search-icon" />
+          <input type="text" placeholder="Search installed apps..." bind:value={appQuery} />
+        </div>
+        <button
+          type="button"
+          class="btn btn-ghost"
+          disabled={loadingApps}
+          onclick={() => loadInstalledApps(true)}
+        >
+          <RefreshCw size={14} class={loadingApps ? 'spin' : ''} />
+          <span>Refresh</span>
+        </button>
+      </div>
+    </div>
+
+    {#if uninstallError}
+      <div class="safety-note">
+        <AlertTriangle size={14} />
+        <span>{uninstallError}</span>
+      </div>
+    {/if}
+
+    {#if sweepAppName && !uninstallingAppId}
+      <section class="panel">
+        <div class="panel-head">
+          <Folder size={15} class="text-cyan" />
+          <h3>Leftovers Detected for {sweepAppName} ({sweepResults.length})</h3>
+          {#if selectedPaths.size > 0}
+            <div class="action-btns" style="margin-left: auto;">
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                disabled={isDeleting}
+                onclick={() => (confirmMode = 'recycle')}
+              >
+                <RotateCcw size={13} />
+                <span>Recycle ({formatBytes(selectedBytes)})</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-danger btn-sm"
+                disabled={isDeleting}
+                onclick={() => (confirmMode = 'permanent')}
+              >
+                <Trash2 size={13} />
+                <span>Delete Permanently</span>
+              </button>
+            </div>
+          {/if}
+        </div>
+        {#if sweepResults.length === 0}
+          <p class="empty-msg">No leftover folders were found for {sweepAppName}.</p>
+        {:else}
+          <div class="list">
+            {#each sweepResults as folder (folder.path)}
+              <label class="item-row">
+                <input
+                  type="checkbox"
+                  checked={selectedPaths.has(folder.path)}
+                  onchange={() => togglePath(folder.path)}
+                />
+                <div class="item-main">
+                  <div class="item-top">
+                    <span class="item-name">{folder.name}</span>
+                    <span class="badge loc">{folder.location}</span>
+                  </div>
+                  <span class="item-reason">{folder.path} · {folder.reason}</span>
+                </div>
+                <span class="item-size">{folder.formatted_size}</span>
+              </label>
+            {/each}
+          </div>
+        {/if}
+      </section>
+    {/if}
+
+    <section class="panel">
+      <div class="panel-head">
+        <PackageX size={15} class="text-cyan" />
+        <h3>Installed Applications ({filteredApps.length})</h3>
+      </div>
+      {#if loadingApps}
+        <p class="empty-msg">Reading Windows Uninstall registry...</p>
+      {:else if filteredApps.length === 0}
+        <p class="empty-msg">No installed applications match your filter.</p>
+      {:else}
+        <div class="list">
+          {#each filteredApps as app (app.id)}
+            <div class="item-row">
+              <div class="item-main">
+                <span class="item-name">{app.name}</span>
+                <span class="item-reason">
+                  {app.publisher || 'Unknown publisher'}{app.version ? ` · v${app.version}` : ''}
+                </span>
+              </div>
+              <button
+                type="button"
+                class="btn btn-danger btn-sm"
+                disabled={Boolean(uninstallingAppId)}
+                onclick={() => handleUninstallAndSweep(app)}
+              >
+                <Trash2 size={13} />
+                <span>
+                  {uninstallingAppId === app.id ? 'Uninstalling...' : 'Uninstall & Sweep'}
+                </span>
+              </button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+  {/if}
 </div>
 
 <ConfirmModal
@@ -224,6 +448,59 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+  }
+
+  .mode-tabs {
+    display: flex;
+    gap: 6px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 4px;
+    align-self: flex-start;
+  }
+
+  .mode-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: var(--radius-sm);
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .mode-btn.active {
+    background: var(--primary);
+    color: #fff;
+  }
+
+  .app-search-box {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .app-search-box :global(.search-icon) {
+    position: absolute;
+    left: 10px;
+    color: var(--text-muted);
+    pointer-events: none;
+  }
+
+  .app-search-box input {
+    padding: 7px 10px 7px 30px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-base);
+    color: var(--text-main);
+    font-size: 12.5px;
+    min-width: 220px;
+    outline: none;
   }
 
   .controls-card {

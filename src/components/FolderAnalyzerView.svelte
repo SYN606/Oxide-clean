@@ -14,7 +14,7 @@
   } from 'lucide-svelte';
   import { callBackend, formatDate } from '../lib/tauri.js';
 
-  let { drives = [], analyzerProgress = null } = $props();
+  let { drives = [], analyzerProgress = null, onToast } = $props();
 
   let currentPath = $state('C:\\');
   let historyStack = $state([]);
@@ -43,6 +43,8 @@
     isScanning = true;
     try {
       result = await callBackend('scan_folder_sizes', { rootPath: target });
+    } catch (err) {
+      onToast?.('error', `Folder scan failed: ${err}`);
     } finally {
       isScanning = false;
     }
@@ -71,7 +73,7 @@
       const targetDrive = (currentPath && currentPath.slice(0, 3)) || (drives[0]?.drive ?? 'C:\\');
       snapshotDiff = await callBackend('capture_and_compare_snapshot', { driveRoot: targetDrive });
     } catch (err) {
-      dismMessage = `Snapshot failed: ${err}`;
+      onToast?.('error', `Snapshot failed: ${err}`);
     } finally {
       isSnapshotting = false;
     }
@@ -84,7 +86,7 @@
     try {
       systemFootprint = await callBackend('get_system_footprint');
     } catch (err) {
-      dismMessage = `System footprint check failed: ${err}`;
+      onToast?.('error', `System footprint check failed: ${err}`);
     } finally {
       isLoadingFootprint = false;
     }
@@ -258,6 +260,41 @@
   {/if}
 
   {#if result && result.entries.length > 0}
+    {@const topEntries = result.entries.slice(0, 12)}
+    {@const palette = ['#3b82f6', '#06b6d4', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899']}
+    <div class="treemap-card">
+      <div class="treemap-head">
+        <strong>Storage Treemap (Top {topEntries.length} in {result.root_path})</strong>
+        <span class="sub">Click any folder block to drill down</span>
+      </div>
+      <div class="stacked-bar" aria-label="Proportional storage breakdown">
+        {#each topEntries as entry, idx (entry.path + entry.name)}
+          {#if entry.percent_of_parent > 0}
+            <div
+              class="stacked-seg"
+              style="width: {Math.max(1, entry.percent_of_parent)}%; background: {palette[idx % palette.length]}"
+              title="{entry.name} — {entry.formatted_size} ({entry.percent_of_parent}%)"
+            ></div>
+          {/if}
+        {/each}
+      </div>
+      <div class="treemap-grid">
+        {#each topEntries as entry, idx (entry.path + entry.name)}
+          <button
+            type="button"
+            class="treemap-block {entry.is_dir ? 'clickable' : ''}"
+            style="flex-grow: {Math.max(6, Math.round(entry.percent_of_parent * 10))}; border-top-color: {palette[idx % palette.length]}"
+            disabled={!entry.is_dir || isScanning}
+            onclick={() => entry.is_dir && scanPath(entry.path, true)}
+            title="{entry.path} — {entry.formatted_size}"
+          >
+            <span class="tm-name">{entry.name}</span>
+            <span class="tm-meta">{entry.formatted_size} · {entry.percent_of_parent}%</span>
+          </button>
+        {/each}
+      </div>
+    </div>
+
     <div class="folder-list">
       {#each result.entries as entry (entry.path + entry.name)}
         <button
@@ -307,6 +344,85 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+  }
+
+  .treemap-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 13px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .treemap-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 13px;
+  }
+
+  .stacked-bar {
+    height: 10px;
+    border-radius: var(--radius-full);
+    background: var(--bg-base);
+    overflow: hidden;
+    display: flex;
+    gap: 1px;
+  }
+
+  .stacked-seg {
+    height: 100%;
+    min-width: 3px;
+  }
+
+  .treemap-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .treemap-block {
+    min-width: 125px;
+    flex-basis: 130px;
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    border-top: 3px solid var(--primary);
+    background: var(--bg-surface);
+    color: var(--text-main);
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    cursor: default;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+
+  .treemap-block.clickable {
+    cursor: pointer;
+  }
+
+  .treemap-block.clickable:hover:not(:disabled) {
+    background: var(--bg-card-hover);
+    border-color: rgba(59, 130, 246, 0.5);
+  }
+
+  .tm-name {
+    font-size: 12px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tm-meta {
+    font-size: 11px;
+    color: var(--cyan);
+    font-weight: 600;
   }
 
   .toolbar-card {

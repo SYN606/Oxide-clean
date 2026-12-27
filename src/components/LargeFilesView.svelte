@@ -16,6 +16,7 @@
     defaultMinMb = 100,
     largeScanProgress = null,
     onFilesDeleted,
+    onToast,
   } = $props();
 
   let targetPath = $state('C:\\');
@@ -55,6 +56,8 @@
         minSizeMb: Number(minSizeMb) || 100,
       });
       scanResult = res;
+    } catch (err) {
+      onToast?.('error', `Large file scan failed: ${err}`);
     } finally {
       isScanning = false;
     }
@@ -94,6 +97,8 @@
       }
       selectedPaths = new Set();
       onFilesDeleted?.(res);
+    } catch (err) {
+      onToast?.('error', `Delete failed: ${err}`);
     } finally {
       isDeleting = false;
     }

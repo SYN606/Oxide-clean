@@ -177,22 +177,46 @@ fn expand_wildcard_subdirs(parent: &Path, sub_pattern: &str) -> Vec<PathBuf> {
     resolved
 }
 
-fn collect_chromium_caches(user_data_dir: &Path) -> Vec<PathBuf> {
+fn collect_chromium_subpaths(user_data_dir: &Path, subs: &[&str]) -> Vec<PathBuf> {
     let mut v = Vec::new();
     if !user_data_dir.is_dir() {
         return v;
     }
-
-    for sub in [
-        "Cache",
-        "Code Cache",
-        "GPUCache",
-        "DawnGraphiteCache",
-        "DawnWebGPUCache",
-        "Service Worker/CacheStorage",
-    ] {
+    for sub in subs {
         v.extend(expand_wildcard_subdirs(user_data_dir, sub));
     }
+    v
+}
+
+fn collect_all_chromium_user_data() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let l = PathBuf::from(local);
+        dirs.push(l.join("Google").join("Chrome").join("User Data"));
+        dirs.push(l.join("Microsoft").join("Edge").join("User Data"));
+        dirs.push(l.join("BraveSoftware").join("Brave-Browser").join("User Data"));
+        dirs.push(l.join("Vivaldi").join("User Data"));
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let a = PathBuf::from(appdata).join("Opera Software");
+        dirs.push(a.join("Opera Stable"));
+        dirs.push(a.join("Opera GX Stable"));
+    }
+    dirs
+}
+
+fn collect_chromium_caches(user_data_dir: &Path) -> Vec<PathBuf> {
+    let mut v = collect_chromium_subpaths(
+        user_data_dir,
+        &[
+            "Cache",
+            "Code Cache",
+            "GPUCache",
+            "DawnGraphiteCache",
+            "DawnWebGPUCache",
+            "Service Worker/CacheStorage",
+        ],
+    );
 
     for root_sub in ["ShaderCache", "GrShaderCache", "GraphiteDawnCache"] {
         let p = user_data_dir.join(root_sub);
@@ -644,6 +668,61 @@ pub fn get_rules() -> Vec<CleanerRule> {
                 } else {
                     vec![]
                 }
+            },
+            file_filter: None,
+        },
+        CleanerRule {
+            id: "browser_cookies_storage",
+            name: "Browser Cookies & Site Storage",
+            category: "Browsers",
+            description: "Opt-in: Clears cookies, Local Storage, and IndexedDB across Chrome, Edge, Firefox, Brave, Opera & Vivaldi (signs out of websites; keeps bookmarks & passwords)",
+            default_selected: false,
+            requires_admin: false,
+            is_special: true,
+            respects_age_filter: false,
+            process_names: &["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe"],
+            path_resolver: || {
+                let mut v = Vec::new();
+                for ud in collect_all_chromium_user_data() {
+                    v.extend(collect_chromium_subpaths(
+                        &ud,
+                        &["Network/Cookies", "Cookies", "Local Storage", "IndexedDB", "Session Storage"],
+                    ));
+                }
+                if let Ok(appdata) = std::env::var("APPDATA") {
+                    let ff = PathBuf::from(appdata).join("Mozilla").join("Firefox").join("Profiles");
+                    v.extend(expand_wildcard_subdirs(&ff, "cookies.sqlite"));
+                    v.extend(expand_wildcard_subdirs(&ff, "webappsstore.sqlite"));
+                    v.extend(expand_wildcard_subdirs(&ff, "storage/default"));
+                }
+                deduplicate_paths(v)
+            },
+            file_filter: None,
+        },
+        CleanerRule {
+            id: "browser_history_sessions",
+            name: "Browser History & Session Tabs",
+            category: "Browsers",
+            description: "Opt-in: Clears browsing history, visited links, and open session tabs across browsers (bookmarks preserved)",
+            default_selected: false,
+            requires_admin: false,
+            is_special: true,
+            respects_age_filter: false,
+            process_names: &["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe"],
+            path_resolver: || {
+                let mut v = Vec::new();
+                for ud in collect_all_chromium_user_data() {
+                    v.extend(collect_chromium_subpaths(
+                        &ud,
+                        &["History", "History-journal", "Visited Links", "Top Sites", "Sessions"],
+                    ));
+                }
+                if let Ok(appdata) = std::env::var("APPDATA") {
+                    let ff = PathBuf::from(appdata).join("Mozilla").join("Firefox").join("Profiles");
+                    v.extend(expand_wildcard_subdirs(&ff, "formhistory.sqlite"));
+                    v.extend(expand_wildcard_subdirs(&ff, "sessionstore-backups"));
+                }
+                deduplicate_paths(v)
             },
             file_filter: None,
         },
@@ -1255,9 +1334,7 @@ mod win32 {
     const FOF_ALLOWUNDO: u16 = 0x0040;
     const FOF_NOERRORUI: u16 = 0x0400;
 
-    fn to_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-    }
+    use crate::win_util::to_wide;
 
     pub fn query_recycle_bin() -> (u64, u64) {
         let mut info = SHQUERYRBINFO {

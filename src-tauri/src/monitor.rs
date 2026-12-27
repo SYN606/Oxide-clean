@@ -74,8 +74,8 @@ pub fn tenths_kelvin_to_celsius(tenths_k: u32) -> f32 {
 #[cfg(target_os = "windows")]
 mod win32_mon {
     use super::*;
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
+    use crate::win_util::win32_reg::*;
+    use crate::win_util::to_wide;
     use std::os::windows::process::CommandExt;
 
     const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -115,11 +115,7 @@ mod win32_mon {
         ull_avail_extended_virtual: u64,
     }
 
-    type HKEY = *mut core::ffi::c_void;
     type HMODULE = *mut core::ffi::c_void;
-    const HKEY_LOCAL_MACHINE: HKEY = 0x80000002usize as HKEY;
-    const KEY_READ: u32 = 0x20019;
-    const ERROR_SUCCESS: i32 = 0;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -136,33 +132,9 @@ mod win32_mon {
         fn FreeLibrary(hLibModule: HMODULE) -> i32;
     }
 
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegOpenKeyExW(
-            hKey: HKEY,
-            lpSubKey: *const u16,
-            ulOptions: u32,
-            samDesired: u32,
-            phkResult: *mut HKEY,
-        ) -> i32;
-        fn RegQueryValueExW(
-            hKey: HKEY,
-            lpValueName: *const u16,
-            lpReserved: *mut u32,
-            lpType: *mut u32,
-            lpData: *mut u8,
-            lpcbData: *mut u32,
-        ) -> i32;
-        fn RegCloseKey(hKey: HKEY) -> i32;
-    }
-
     #[link(name = "shell32")]
     extern "system" {
         fn IsUserAnAdmin() -> i32;
-    }
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
     fn ft_to_u64(ft: FILETIME) -> u64 {
@@ -187,36 +159,14 @@ mod win32_mon {
         let cores = si.dw_number_of_processors.max(1);
 
         let sub = to_wide("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0");
-        let val = to_wide("ProcessorNameString");
         let mut hkey: HKEY = std::ptr::null_mut();
         let mut cpu_name = "Windows Processor".to_string();
 
         if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, KEY_READ, &mut hkey) }
             == ERROR_SUCCESS
         {
-            let mut buf = vec![0u16; 256];
-            let mut len = (buf.len() * 2) as u32;
-            let mut rtype = 0u32;
-            if unsafe {
-                RegQueryValueExW(
-                    hkey,
-                    val.as_ptr(),
-                    std::ptr::null_mut(),
-                    &mut rtype,
-                    buf.as_mut_ptr() as *mut u8,
-                    &mut len,
-                )
-            } == ERROR_SUCCESS
-                && len >= 2
-            {
-                let chars = (len as usize / 2).min(buf.len());
-                let s = String::from_utf16_lossy(&buf[..chars])
-                    .trim_end_matches('\0')
-                    .trim()
-                    .to_string();
-                if !s.is_empty() {
-                    cpu_name = s;
-                }
+            if let Some(s) = read_reg_string(hkey, "ProcessorNameString") {
+                cpu_name = s;
             }
             unsafe {
                 RegCloseKey(hkey);
@@ -379,54 +329,142 @@ mod win32_mon {
         if !is_admin {
             return (
                 vec![],
-                Some("Run as Administrator to query Windows ACPI CPU/motherboard thermal sensors.".to_string()),
+                Some("Run as Administrator to query Windows CPU, NVMe & ACPI thermal sensors.".to_string()),
             );
         }
 
-        let ps_cmd = "Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.InstanceName)|$($_.CurrentTemperature)\" }";
+        // Query multiple Windows sensor sources in one fast PowerShell pass:
+        // 1. LibreHardwareMonitor / OpenHardwareMonitor WMI (if running)
+        // 2. Win32_PerfFormattedData_Counters_ThermalZoneInformation (HighPrecisionTemperature / Temperature)
+        // 3. PhysicalDisk / NVMe StorageReliabilityCounter Temperature
+        // 4. MSAcpi_ThermalZoneTemperature (fallback)
+        let ps_cmd = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+foreach ($ns in @('root/LibreHardwareMonitor', 'root/OpenHardwareMonitor')) {
+  Get-CimInstance -Namespace $ns -ClassName Sensor | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Value -gt 0 -and $_.Value -lt 130 } | ForEach-Object {
+    "LHM|$($_.Name)|$([math]::Round($_.Value, 1))"
+  }
+}
+Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation | ForEach-Object {
+  $t = if ($_.HighPrecisionTemperature -gt 2000) { [math]::Round(($_.HighPrecisionTemperature - 2732) / 10, 1) } elseif ($_.Temperature -gt 200) { [math]::Round($_.Temperature - 273.15, 1) } else { 0 }
+  if ($t -gt 5 -and $t -lt 130) { "TZINFO|$($_.Name)|$t" }
+}
+Get-PhysicalDisk | ForEach-Object {
+  $r = $_ | Get-StorageReliabilityCounter
+  if ($r -and $r.Temperature -gt 5 -and $r.Temperature -lt 120) {
+    "DISK|$($_.FriendlyName)|$($r.Temperature)"
+  }
+}
+Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature | ForEach-Object {
+  "ACPI|$($_.InstanceName)|$($_.CurrentTemperature)"
+}
+"#;
         let output = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", ps_cmd])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
 
         let Ok(out) = output else {
-            return (vec![], Some("Unable to query ACPI thermal zones.".to_string()));
+            return (vec![], Some("Unable to query hardware thermal sensors.".to_string()));
         };
 
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let mut zones = Vec::new();
-        for (idx, line) in stdout.lines().enumerate() {
+        let mut real_zones: Vec<ThermalZoneReading> = Vec::new();
+        let mut acpi_zones: Vec<ThermalZoneReading> = Vec::new();
+
+        for line in stdout.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some((raw_name, raw_temp)) = trimmed.split_once('|') {
-                if let Ok(tenths_k) = raw_temp.trim().parse::<u32>() {
-                    if tenths_k > 2000 && tenths_k < 4500 {
-                        let clean_name = raw_name
+            let mut parts = trimmed.splitn(3, '|');
+            let (Some(kind), Some(raw_name), Some(raw_val)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+
+            match kind {
+                "LHM" => {
+                    if let Ok(temp_c) = raw_val.trim().parse::<f32>() {
+                        real_zones.push(ThermalZoneReading {
+                            name: raw_name.trim().to_string(),
+                            temp_c,
+                            source: "Hardware Sensor".to_string(),
+                        });
+                    }
+                }
+                "TZINFO" => {
+                    if let Ok(temp_c) = raw_val.trim().parse::<f32>() {
+                        let clean = raw_name
                             .split('\\')
                             .last()
                             .unwrap_or("Thermal Zone")
-                            .split('_')
-                            .next()
-                            .unwrap_or("Thermal Zone")
+                            .trim()
                             .to_string();
-                        zones.push(ThermalZoneReading {
-                            name: format!("{} #{}", clean_name, idx + 1),
-                            temp_c: tenths_kelvin_to_celsius(tenths_k),
-                            source: "Windows ACPI".to_string(),
+                        let reading = ThermalZoneReading {
+                            name: clean,
+                            temp_c,
+                            source: "Windows Thermal".to_string(),
+                        };
+                        if (temp_c - 27.8).abs() <= 0.2 {
+                            acpi_zones.push(reading);
+                        } else {
+                            real_zones.push(reading);
+                        }
+                    }
+                }
+                "DISK" => {
+                    if let Ok(temp_c) = raw_val.trim().parse::<f32>() {
+                        real_zones.push(ThermalZoneReading {
+                            name: format!("{} (SSD/NVMe)", raw_name.trim()),
+                            temp_c,
+                            source: "Storage SMART".to_string(),
                         });
                     }
+                }
+                "ACPI" => {
+                    if let Ok(tenths_k) = raw_val.trim().parse::<u32>() {
+                        if tenths_k > 2000 && tenths_k < 4500 {
+                            let temp_c = tenths_kelvin_to_celsius(tenths_k);
+                            let clean_name = raw_name
+                                .split('\\')
+                                .last()
+                                .unwrap_or("Thermal Zone")
+                                .split('_')
+                                .next()
+                                .unwrap_or("Thermal Zone")
+                                .to_string();
+                            acpi_zones.push(ThermalZoneReading {
+                                name: format!("{} #{}", clean_name, acpi_zones.len() + 1),
+                                temp_c,
+                                source: "Windows ACPI".to_string(),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Prefer real hardware/thermal/SMART sensors; only fall back to ACPI if no real sensors exist,
+        // or append non-stub ACPI readings. (3010 tenths-K = 27.8°C is a common static BIOS ACPI stub.)
+        if real_zones.is_empty() {
+            real_zones.extend(acpi_zones);
+        } else {
+            for z in acpi_zones {
+                if (z.temp_c - 27.8).abs() > 0.2 {
+                    real_zones.push(z);
                 }
             }
         }
 
-        let note = if zones.is_empty() {
-            Some("No ACPI thermal zones exposed by this motherboard firmware.".to_string())
+        let note = if real_zones.is_empty() {
+            Some("No thermal sensors exposed by firmware (install LibreHardwareMonitor for per-core CPU temps).".to_string())
         } else {
             None
         };
-        (zones, note)
+        (real_zones, note)
     }
 
     #[repr(C)]

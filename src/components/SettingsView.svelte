@@ -16,9 +16,31 @@
   let dismRunning = $state(false);
   let dismOutput = $state('');
   let dismError = $state('');
+  let scheduleMsg = $state('');
+  let scheduleErr = $state('');
 
   function updateAge(hours) {
     onSaveSettings({ ...settings, temp_min_age_hours: Number(hours) });
+  }
+
+  function toggleMinimizeToTray() {
+    onSaveSettings({ ...settings, minimize_to_tray: !settings.minimize_to_tray });
+  }
+
+  async function updateSchedule(enabled, frequency) {
+    scheduleMsg = '';
+    scheduleErr = '';
+    try {
+      const msg = await callBackend('set_cleanup_schedule', { enabled, frequency });
+      scheduleMsg = msg;
+      onSaveSettings({
+        ...settings,
+        scheduled_clean_enabled: enabled,
+        scheduled_clean_frequency: frequency,
+      });
+    } catch (err) {
+      scheduleErr = String(err);
+    }
   }
 
   function addExclusion() {
@@ -81,6 +103,53 @@
         <option value={168}>Older than 7 days</option>
       </select>
     </div>
+
+    <div class="setting-row">
+      <div class="setting-info">
+        <strong>Minimize to System Tray on Close</strong>
+        <span>Keep OxideClean running in the Windows tray for quick Clean &amp; RAM Optimize access.</span>
+      </div>
+      <button
+        type="button"
+        class="btn {settings.minimize_to_tray ? 'btn-primary' : 'btn-ghost'}"
+        onclick={toggleMinimizeToTray}
+      >
+        {settings.minimize_to_tray ? 'Enabled' : 'Disabled'}
+      </button>
+    </div>
+
+    <div class="setting-row">
+      <div class="setting-info">
+        <strong>Scheduled Background Cleanup</strong>
+        <span>Run silent safe-cache cleanup automatically via Windows Task Scheduler (03:00 AM).</span>
+      </div>
+      <div class="schedule-controls">
+        <select
+          class="setting-select"
+          value={settings.scheduled_clean_frequency || 'WEEKLY'}
+          onchange={(e) => updateSchedule(Boolean(settings.scheduled_clean_enabled), e.target.value)}
+        >
+          <option value="WEEKLY">Weekly (Sundays)</option>
+          <option value="DAILY">Daily</option>
+        </select>
+        <button
+          type="button"
+          class="btn {settings.scheduled_clean_enabled ? 'btn-primary' : 'btn-ghost'}"
+          disabled={!isAdmin}
+          onclick={() =>
+            updateSchedule(!settings.scheduled_clean_enabled, settings.scheduled_clean_frequency || 'WEEKLY')}
+        >
+          {settings.scheduled_clean_enabled ? 'Scheduled' : 'Enable Schedule'}
+        </button>
+      </div>
+    </div>
+
+    {#if scheduleMsg}
+      <p class="sched-msg ok">{scheduleMsg}</p>
+    {/if}
+    {#if scheduleErr}
+      <p class="sched-msg err">{scheduleErr}</p>
+    {/if}
   </section>
 
   <!-- Exclusions -->
@@ -198,6 +267,25 @@
     font-weight: 700;
     color: var(--text-main);
     margin-bottom: 2px;
+  }
+
+  .schedule-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .sched-msg {
+    font-size: 12px;
+    margin: 0;
+  }
+
+  .sched-msg.ok {
+    color: var(--emerald);
+  }
+
+  .sched-msg.err {
+    color: var(--rose);
   }
 
   .card-head p {

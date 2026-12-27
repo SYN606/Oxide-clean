@@ -269,6 +269,74 @@ mod imp {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub mod win32_reg {
+    use super::to_wide;
+
+    pub type HKEY = *mut core::ffi::c_void;
+    pub const HKEY_LOCAL_MACHINE: HKEY = 0x80000002usize as HKEY;
+    pub const KEY_READ: u32 = 0x20019;
+    pub const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        pub fn RegOpenKeyExW(
+            hKey: HKEY,
+            lpSubKey: *const u16,
+            ulOptions: u32,
+            samDesired: u32,
+            phkResult: *mut HKEY,
+        ) -> i32;
+        pub fn RegEnumKeyExW(
+            hKey: HKEY,
+            dwIndex: u32,
+            lpName: *mut u16,
+            lpcchName: *mut u32,
+            lpReserved: *mut u32,
+            lpClass: *mut u16,
+            lpcchClass: *mut u32,
+            lpftLastWriteTime: *mut u8,
+        ) -> i32;
+        pub fn RegQueryValueExW(
+            hKey: HKEY,
+            lpValueName: *const u16,
+            lpReserved: *mut u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
+        ) -> i32;
+        pub fn RegCloseKey(hKey: HKEY) -> i32;
+    }
+
+    pub fn read_reg_string(hkey: HKEY, value_name: &str) -> Option<String> {
+        let name_w = to_wide(value_name);
+        let mut buf = vec![0u16; 512];
+        let mut byte_len = (buf.len() * 2) as u32;
+        let mut rtype: u32 = 0;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut rtype,
+                buf.as_mut_ptr() as *mut u8,
+                &mut byte_len,
+            )
+        };
+        if rc == ERROR_SUCCESS && byte_len >= 2 {
+            let char_len = (byte_len as usize / 2).min(buf.len());
+            let s = String::from_utf16_lossy(&buf[..char_len])
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+}
+
 pub use imp::{
     enable_privilege, nt_memory_list_command, read_memory_status, run_cmd_hidden, to_wide,
     MEMORY_EMPTY_WORKING_SETS, MEMORY_FLUSH_MODIFIED_LIST, MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST,

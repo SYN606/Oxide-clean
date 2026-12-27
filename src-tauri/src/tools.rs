@@ -9,6 +9,8 @@ pub struct NetworkAdapterInfo {
     pub gateway: String,
     pub dns_servers: String,
     pub mac: String,
+    pub link_speed: String,
+    pub is_virtual: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,59 +18,6 @@ pub struct NetworkToolResult {
     pub action: String,
     pub success: bool,
     pub output: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScheduledTaskEntry {
-    pub name: String,
-    pub path: String,
-    pub state: String,
-}
-
-pub fn parse_scheduled_tasks_json(raw: &str) -> Vec<ScheduledTaskEntry> {
-    #[derive(Deserialize)]
-    struct RawTask {
-        #[serde(rename = "TaskName")]
-        task_name: Option<String>,
-        #[serde(rename = "TaskPath")]
-        task_path: Option<String>,
-        #[serde(rename = "State")]
-        state: Option<serde_json::Value>,
-    }
-
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return vec![];
-    }
-
-    let items: Vec<RawTask> = if trimmed.starts_with('[') {
-        serde_json::from_str(trimmed).unwrap_or_default()
-    } else if trimmed.starts_with('{') {
-        serde_json::from_str::<RawTask>(trimmed)
-            .map(|t| vec![t])
-            .unwrap_or_default()
-    } else {
-        vec![]
-    };
-
-    items
-        .into_iter()
-        .filter_map(|t| {
-            let name = t.task_name?;
-            let path = t.task_path.unwrap_or_else(|| "\\".to_string());
-            let state = match t.state {
-                Some(serde_json::Value::String(s)) => s,
-                Some(serde_json::Value::Number(n)) => match n.as_u64() {
-                    Some(1) => "Disabled".to_string(),
-                    Some(3) => "Ready".to_string(),
-                    Some(4) => "Running".to_string(),
-                    _ => n.to_string(),
-                },
-                _ => "Unknown".to_string(),
-            };
-            Some(ScheduledTaskEntry { name, path, state })
-        })
-        .collect()
 }
 
 #[cfg(target_os = "windows")]
@@ -91,6 +40,7 @@ Get-NetIPConfiguration | Where-Object { $_.IPv4Address -ne $null -and $_.NetAdap
     gateway = ($_.IPv4DefaultGateway.NextHop -join ', ')
     dns_servers = (($_.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | Select-Object -ExpandProperty ServerAddresses) -join ', ')
     mac = $_.NetAdapter.MacAddress
+    link_speed = $_.NetAdapter.LinkSpeed
   }
 } | ConvertTo-Json -Compress
 "#;
@@ -107,6 +57,7 @@ Get-NetIPConfiguration | Where-Object { $_.IPv4Address -ne $null -and $_.NetAdap
             gateway: Option<String>,
             dns_servers: Option<String>,
             mac: Option<String>,
+            link_speed: Option<String>,
         }
         let parsed: Vec<RawNet> = if trimmed.starts_with('[') {
             serde_json::from_str(trimmed).unwrap_or_default()
@@ -118,24 +69,47 @@ Get-NetIPConfiguration | Where-Object { $_.IPv4Address -ne $null -and $_.NetAdap
             vec![]
         };
 
-        Ok(parsed
+        let mut adapters: Vec<NetworkAdapterInfo> = parsed
             .into_iter()
             .filter_map(|r| {
                 let ipv4 = non_empty_or_dash(r.ipv4);
-                // Skip unconfigured APIPA (169.254.x.x) adapters
                 if ipv4.starts_with("169.254.") {
                     return None;
                 }
+                let name = r.name.unwrap_or_else(|| "Adapter".to_string());
+                let description = r.description.unwrap_or_default();
+                let gateway = non_empty_or_dash(r.gateway);
+                let hay = format!("{} {}", name, description).to_lowercase();
+                let is_virtual = hay.contains("vmware")
+                    || hay.contains("virtual")
+                    || hay.contains("vethernet")
+                    || hay.contains("hyper-v")
+                    || hay.contains("loopback")
+                    || hay.contains("tap-")
+                    || hay.contains("wireguard")
+                    || hay.contains("zerotier")
+                    || gateway == "-";
+
                 Some(NetworkAdapterInfo {
-                    name: r.name.unwrap_or_else(|| "Adapter".to_string()),
-                    description: r.description.unwrap_or_default(),
+                    name,
+                    description,
                     ipv4,
-                    gateway: non_empty_or_dash(r.gateway),
+                    gateway,
                     dns_servers: non_empty_or_dash(r.dns_servers),
                     mac: non_empty_or_dash(r.mac),
+                    link_speed: non_empty_or_dash(r.link_speed),
+                    is_virtual,
                 })
             })
-            .collect())
+            .collect();
+
+        adapters.sort_by(|a, b| {
+            let a_pri = !a.is_virtual && a.gateway != "-";
+            let b_pri = !b.is_virtual && b.gateway != "-";
+            b_pri.cmp(&a_pri).then_with(|| a.is_virtual.cmp(&b.is_virtual))
+        });
+
+        Ok(adapters)
     }
 
     pub fn run_network_action(action: &str) -> Result<NetworkToolResult, String> {
@@ -161,7 +135,6 @@ Get-NetIPConfiguration | Where-Object { $_.IPv4Address -ne $null -and $_.NetAdap
             "reset_tcpip" => match run_cmd_hidden("netsh", &["int", "ip", "reset"]) {
                 Ok(out) => Ok(out),
                 Err(err) => {
-                    // Windows 10/11 netsh int ip reset exits 1 when one locked subkey fails even though reset succeeded.
                     if err.contains("Resetting") || err.contains("Restart the computer") {
                         Ok(err)
                     } else {
@@ -170,6 +143,16 @@ Get-NetIPConfiguration | Where-Object { $_.IPv4Address -ne $null -and $_.NetAdap
                 }
             },
             "clear_arp" => run_cmd_hidden("netsh", &["interface", "ip", "delete", "arpcache"]),
+            "test_connectivity" => {
+                let cf = run_cmd_hidden("ping", &["-n", "2", "-w", "1500", "1.1.1.1"]);
+                let gg = run_cmd_hidden("ping", &["-n", "2", "-w", "1500", "8.8.8.8"]);
+                match (cf, gg) {
+                    (Ok(o1), Ok(o2)) => Ok(format!("=== Cloudflare DNS (1.1.1.1) ===\n{}\n\n=== Google DNS (8.8.8.8) ===\n{}", o1, o2)),
+                    (Ok(o1), Err(e2)) => Ok(format!("=== Cloudflare DNS (1.1.1.1) ===\n{}\n\n=== Google DNS (8.8.8.8) ===\n{}", o1, e2)),
+                    (Err(e1), Ok(o2)) => Ok(format!("=== Cloudflare DNS (1.1.1.1) ===\n{}\n\n=== Google DNS (8.8.8.8) ===\n{}", e1, o2)),
+                    (Err(e1), Err(e2)) => Err(format!("=== 1.1.1.1 ===\n{}\n\n=== 8.8.8.8 ===\n{}", e1, e2)),
+                }
+            }
             _ => return Err(format!("Unsupported network action: {}", action)),
         };
 
@@ -196,19 +179,41 @@ Get-NetIPConfiguration | Where-Object { $_.IPv4Address -ne $null -and $_.NetAdap
         run_cmd_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &ps])
     }
 
-    pub fn get_scheduled_tasks() -> Result<Vec<ScheduledTaskEntry>, String> {
-        let ps = "Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\\Microsoft\\*' } | Select-Object TaskName, TaskPath, @{Name='State';Expression={$_.State.ToString()}} | ConvertTo-Json -Compress";
-        let out = run_cmd_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", ps])?;
-        if out == "Command completed successfully." {
-            return Ok(vec![]);
+    pub fn set_cleanup_schedule(enabled: bool, frequency: &str) -> Result<String, String> {
+        let task_name = "OxideClean AutoClean";
+        if !enabled {
+            let _ = run_cmd_hidden("schtasks", &["/Delete", "/TN", task_name, "/F"]);
+            return Ok("Scheduled automatic cleanup disabled.".to_string());
         }
-        Ok(parse_scheduled_tasks_json(&out))
-    }
 
-    pub fn set_scheduled_task(task_path: &str, task_name: &str, enable: bool) -> Result<String, String> {
-        let full = format!("{}{}", task_path, task_name);
-        let flag = if enable { "/ENABLE" } else { "/DISABLE" };
-        run_cmd_hidden("schtasks", &["/Change", "/TN", &full, flag])
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Could not resolve executable path: {}", e))?;
+        let tr = format!("\"{}\" --silent-clean", exe.display());
+        let freq = if frequency.eq_ignore_ascii_case("DAILY") {
+            "DAILY"
+        } else {
+            "WEEKLY"
+        };
+
+        if freq == "DAILY" {
+            run_cmd_hidden(
+                "schtasks",
+                &[
+                    "/Create", "/TN", task_name, "/TR", &tr, "/SC", "DAILY", "/ST", "03:00",
+                    "/RL", "HIGHEST", "/F",
+                ],
+            )?;
+            Ok("Scheduled daily background cleanup at 03:00 AM.".to_string())
+        } else {
+            run_cmd_hidden(
+                "schtasks",
+                &[
+                    "/Create", "/TN", task_name, "/TR", &tr, "/SC", "WEEKLY", "/D", "SUN",
+                    "/ST", "03:00", "/RL", "HIGHEST", "/F",
+                ],
+            )?;
+            Ok("Scheduled weekly background cleanup (Sundays at 03:00 AM).".to_string())
+        }
     }
 }
 
@@ -224,10 +229,7 @@ mod win32_tools {
     pub fn run_ssd_trim(_drive_letter: &str) -> Result<String, String> {
         Err("Only supported on Windows".to_string())
     }
-    pub fn get_scheduled_tasks() -> Result<Vec<ScheduledTaskEntry>, String> {
-        Ok(vec![])
-    }
-    pub fn set_scheduled_task(_task_path: &str, _task_name: &str, _enable: bool) -> Result<String, String> {
+    pub fn set_cleanup_schedule(_enabled: bool, _frequency: &str) -> Result<String, String> {
         Err("Only supported on Windows".to_string())
     }
 }
@@ -244,16 +246,8 @@ pub fn run_ssd_trim(drive_letter: &str) -> Result<String, String> {
     win32_tools::run_ssd_trim(drive_letter)
 }
 
-pub fn get_scheduled_tasks() -> Result<Vec<ScheduledTaskEntry>, String> {
-    win32_tools::get_scheduled_tasks()
-}
-
-pub fn set_scheduled_task_enabled(
-    task_path: &str,
-    task_name: &str,
-    enable: bool,
-) -> Result<String, String> {
-    win32_tools::set_scheduled_task(task_path, task_name, enable)
+pub fn set_cleanup_schedule(enabled: bool, frequency: &str) -> Result<String, String> {
+    win32_tools::set_cleanup_schedule(enabled, frequency)
 }
 
 #[cfg(test)]
@@ -261,11 +255,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_scheduled_tasks_json() {
-        let sample = r#"[{"TaskName":"Updater","TaskPath":"\\","State":"Ready"},{"TaskName":"Sync","TaskPath":"\\App\\","State":"Disabled"}]"#;
-        let tasks = parse_scheduled_tasks_json(sample);
-        assert_eq!(tasks.len(), 2);
-        assert_eq!(tasks[0].name, "Updater");
-        assert_eq!(tasks[1].state, "Disabled");
+    fn test_network_adapter_struct_defaults() {
+        let nic = NetworkAdapterInfo {
+            name: "WiFi".to_string(),
+            description: "Intel Wi-Fi 6".to_string(),
+            ipv4: "192.168.1.7".to_string(),
+            gateway: "192.168.1.1".to_string(),
+            dns_servers: "192.168.1.1".to_string(),
+            mac: "5C-B4-7E-6C-2E-92".to_string(),
+            link_speed: "866.7 Mbps".to_string(),
+            is_virtual: false,
+        };
+        assert!(!nic.is_virtual);
+        assert_eq!(nic.gateway, "192.168.1.1");
     }
 }

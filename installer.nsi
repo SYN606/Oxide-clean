@@ -34,7 +34,7 @@ Section "OxideClean" SecMain
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OxideClean" "DisplayName" "OxideClean"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OxideClean" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OxideClean" "DisplayIcon" "$INSTDIR\oxide-clean.exe"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OxideClean" "DisplayVersion" "1.0.0"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OxideClean" "DisplayVersion" "1.5.0"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OxideClean" "Publisher" "OxideClean"
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OxideClean" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OxideClean" "NoRepair" 1

@@ -11,7 +11,7 @@
   import { callBackend, formatBytes, formatDate } from '../lib/tauri.js';
   import ConfirmModal from './ConfirmModal.svelte';
 
-  let { drives = [], analyzerProgress = null, onDeleted } = $props();
+  let { drives = [], analyzerProgress = null, onDeleted, onToast } = $props();
 
   let targetPath = $state('C:\\');
   let minSizeKb = $state(512);
@@ -47,6 +47,8 @@
         rootPath: targetPath.trim(),
         minSizeKb: Number(minSizeKb) || 512,
       });
+    } catch (err) {
+      onToast?.('error', `Duplicate scan failed: ${err}`);
     } finally {
       isScanning = false;
     }
@@ -107,6 +109,8 @@
       }
       selectedPaths = new Set();
       onDeleted?.(res);
+    } catch (err) {
+      onToast?.('error', `Delete failed: ${err}`);
     } finally {
       isDeleting = false;
     }
