@@ -8,104 +8,45 @@
     ShieldCheck,
     AlertTriangle,
     Folder,
-    Search,
+    Link2Off,
+    KeyRound,
+    EyeOff,
   } from 'lucide-svelte';
   import { callBackend, formatBytes, formatDate } from '../lib/tauri.js';
   import ConfirmModal from './ConfirmModal.svelte';
 
-  let { onDeleted, onToast } = $props();
+  let { onDeleted, onToast, onStateUpdated } = $props();
 
-  let activeMode = $state('leftovers'); // 'leftovers' | 'uninstaller'
   let staleDays = $state(30);
   let isScanning = $state(false);
   let isDeleting = $state(false);
   let result = $state(null);
   let selectedPaths = $state(new Set());
+  let selectedRegKeys = $state(new Set());
   let confirmMode = $state(null);
 
-  let installedApps = $state([]);
-  let appsLoaded = $state(false);
-  let loadingApps = $state(false);
-  let appQuery = $state('');
-  let uninstallingAppId = $state('');
-  let sweepResults = $state([]);
-  let sweepAppName = $state('');
-  let uninstallError = $state('');
-
-  let filteredApps = $derived.by(() => {
-    const q = appQuery.trim().toLowerCase();
-    return installedApps.filter(
-      (a) =>
-        !q ||
-        a.name.toLowerCase().includes(q) ||
-        a.publisher.toLowerCase().includes(q)
-    );
-  });
-
   let selectedBytes = $derived.by(() => {
+    if (!result) return 0;
     let total = 0;
-    if (result) {
-      for (const f of result.orphaned_folders) {
-        if (selectedPaths.has(f.path)) total += f.size_bytes;
-      }
-      for (const d of result.stale_downloads) {
-        if (selectedPaths.has(d.path)) total += d.size_bytes;
-      }
-    }
-    for (const f of sweepResults) {
+    for (const f of result.orphaned_folders) {
       if (selectedPaths.has(f.path)) total += f.size_bytes;
+    }
+    for (const s of result.broken_shortcuts || []) {
+      if (selectedPaths.has(s.path)) total += s.size_bytes;
+    }
+    for (const d of result.stale_downloads) {
+      if (selectedPaths.has(d.path)) total += d.size_bytes;
     }
     return total;
   });
 
-  async function loadInstalledApps(force = false) {
-    if (loadingApps || (appsLoaded && !force)) return;
-    loadingApps = true;
-    try {
-      installedApps = (await callBackend('get_installed_apps')) || [];
-      appsLoaded = true;
-    } catch (err) {
-      onToast?.('error', `Failed to load installed apps: ${err}`);
-    } finally {
-      loadingApps = false;
-    }
-  }
-
-  function switchMode(mode) {
-    activeMode = mode;
-    selectedPaths = new Set();
-    if (mode === 'uninstaller') {
-      loadInstalledApps();
-    }
-  }
-
-  async function handleUninstallAndSweep(app) {
-    if (uninstallingAppId) return;
-    uninstallingAppId = app.id;
-    uninstallError = '';
-    sweepResults = [];
-    sweepAppName = app.name;
-    selectedPaths = new Set();
-    try {
-      const leftovers = await callBackend('uninstall_app_and_scan_leftovers', {
-        uninstallString: app.uninstall_string,
-        appName: app.name,
-        publisher: app.publisher,
-        installLocation: app.install_location,
-      });
-      sweepResults = leftovers || [];
-      await loadInstalledApps(true);
-    } catch (err) {
-      uninstallError = String(err);
-    } finally {
-      uninstallingAppId = '';
-    }
-  }
+  let totalSelectedCount = $derived(selectedPaths.size + selectedRegKeys.size);
 
   async function startScan() {
     if (isScanning) return;
     isScanning = true;
     selectedPaths = new Set();
+    selectedRegKeys = new Set();
     try {
       result = await callBackend('scan_leftovers', { staleDays: Number(staleDays) || 30 });
     } catch (err) {
@@ -122,25 +63,61 @@
     selectedPaths = next;
   }
 
+  function toggleRegKey(fullPath) {
+    const next = new Set(selectedRegKeys);
+    if (next.has(fullPath)) next.delete(fullPath);
+    else next.add(fullPath);
+    selectedRegKeys = next;
+  }
+
+  async function ignoreFolder(item) {
+    try {
+      const nextState = await callBackend('ignore_leftover_path', { path: item.path });
+      onStateUpdated?.(nextState);
+      if (result) {
+        const remaining = result.orphaned_folders.filter((f) => f.path !== item.path);
+        const totalBytes = remaining.reduce((acc, f) => acc + f.size_bytes, 0);
+        result = {
+          ...result,
+          orphaned_folders: remaining,
+          total_orphaned_bytes: totalBytes,
+          formatted_orphaned: formatBytes(totalBytes),
+        };
+      }
+      if (selectedPaths.has(item.path)) {
+        const nextSel = new Set(selectedPaths);
+        nextSel.delete(item.path);
+        selectedPaths = nextSel;
+      }
+      onToast?.('success', `Ignored "${item.name}" — added to exclusion list.`);
+    } catch (err) {
+      onToast?.('error', `Failed to ignore path: ${err}`);
+    }
+  }
+
   async function executeDelete(permanent) {
     confirmMode = null;
     const targets = Array.from(selectedPaths);
-    if (targets.length === 0) return;
+    const regTargets = (result?.orphaned_registry_keys || []).filter((k) =>
+      selectedRegKeys.has(k.full_path)
+    );
+    if (targets.length === 0 && regTargets.length === 0) return;
 
     isDeleting = true;
     try {
-      const res = await callBackend('delete_analyzed_paths', {
-        paths: targets,
-        permanent,
-        label: permanent ? 'App Leftovers (Permanent)' : 'App Leftovers (Recycled)',
-      });
-      onDeleted?.(res);
-      if (activeMode === 'uninstaller') {
-        sweepResults = sweepResults.filter((f) => !targets.includes(f.path));
-        selectedPaths = new Set();
-      } else {
-        await startScan();
+      if (targets.length > 0) {
+        const res = await callBackend('delete_analyzed_paths', {
+          paths: targets,
+          permanent,
+          label: permanent ? 'App Leftovers (Permanent)' : 'App Leftovers (Recycled)',
+        });
+        onDeleted?.(res);
       }
+      if (regTargets.length > 0) {
+        const deletedKeys = await callBackend('delete_registry_keys', { keys: regTargets });
+        onToast?.('success', `Removed ${deletedKeys} orphaned registry key(s).`);
+      }
+      await startScan();
     } catch (err) {
       onToast?.('error', `Delete failed: ${err}`);
     } finally {
@@ -150,26 +127,6 @@
 </script>
 
 <div class="leftovers-view">
-  <div class="mode-tabs">
-    <button
-      type="button"
-      class="mode-btn {activeMode === 'leftovers' ? 'active' : ''}"
-      onclick={() => switchMode('leftovers')}
-    >
-      <PackageX size={14} />
-      <span>Orphaned Leftovers</span>
-    </button>
-    <button
-      type="button"
-      class="mode-btn {activeMode === 'uninstaller' ? 'active' : ''}"
-      onclick={() => switchMode('uninstaller')}
-    >
-      <Trash2 size={14} />
-      <span>App Uninstaller &amp; Sweep{appsLoaded ? ` (${installedApps.length})` : ''}</span>
-    </button>
-  </div>
-
-  {#if activeMode === 'leftovers'}
   <div class="controls-card">
     <div class="controls-copy">
       <PackageX size={18} class="text-cyan" />
@@ -201,22 +158,26 @@
         <ShieldCheck size={16} class="text-emerald" />
         <span>
           Matched against <strong>{result.installed_apps_count}</strong> installed Registry entries.
-          Found <strong>{result.orphaned_folders.length}</strong> unmatched folders ({result.formatted_orphaned})
+          Found <strong>{result.orphaned_folders.length}</strong> unmatched folders ({result.formatted_orphaned}),
+          <strong>{(result.broken_shortcuts || []).length}</strong> broken shortcuts,
+          <strong>{(result.orphaned_registry_keys || []).length}</strong> orphaned registry keys,
           and <strong>{result.stale_downloads.length}</strong> old installers ({result.formatted_stale}).
         </span>
       </div>
 
-      {#if selectedPaths.size > 0}
+      {#if totalSelectedCount > 0}
         <div class="action-btns">
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm"
-            disabled={isDeleting}
-            onclick={() => (confirmMode = 'recycle')}
-          >
-            <RotateCcw size={13} />
-            <span>Recycle ({formatBytes(selectedBytes)})</span>
-          </button>
+          {#if selectedPaths.size > 0}
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              disabled={isDeleting}
+              onclick={() => (confirmMode = 'recycle')}
+            >
+              <RotateCcw size={13} />
+              <span>Recycle ({formatBytes(selectedBytes)})</span>
+            </button>
+          {/if}
           <button
             type="button"
             class="btn btn-danger btn-sm"
@@ -224,7 +185,7 @@
             onclick={() => (confirmMode = 'permanent')}
           >
             <Trash2 size={13} />
-            <span>Delete Permanently</span>
+            <span>Delete Permanently ({totalSelectedCount})</span>
           </button>
         </div>
       {/if}
@@ -266,7 +227,88 @@
                 <span class="item-reason">{item.reason} • {item.file_count} files • Modified {formatDate(item.last_modified_unix)}</span>
                 <code class="item-path">{item.path}</code>
               </div>
-              <span class="item-size">{item.formatted_size}</span>
+              <div class="item-right">
+                <span class="item-size">{item.formatted_size}</span>
+                <button
+                  type="button"
+                  class="btn-ignore"
+                  title="Ignore this folder permanently (add to exclusion list)"
+                  onclick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    ignoreFolder(item);
+                  }}
+                >
+                  <EyeOff size={12} />
+                  <span>Ignore</span>
+                </button>
+              </div>
+            </label>
+          {/each}
+        </div>
+      {/if}
+    </section>
+
+    <!-- Broken Shortcuts -->
+    <section class="panel">
+      <div class="panel-head">
+        <Link2Off size={15} />
+        <h3>Broken Desktop &amp; Start Menu Shortcuts ({(result.broken_shortcuts || []).length})</h3>
+      </div>
+
+      {#if (result.broken_shortcuts || []).length === 0}
+        <p class="empty-msg">No broken .lnk shortcuts found on Desktop or Start Menu.</p>
+      {:else}
+        <div class="list">
+          {#each result.broken_shortcuts as sc (sc.path)}
+            <label class="item-row {selectedPaths.has(sc.path) ? 'selected' : ''}">
+              <input
+                type="checkbox"
+                checked={selectedPaths.has(sc.path)}
+                onchange={() => togglePath(sc.path)}
+              />
+              <div class="item-main">
+                <div class="item-top">
+                  <span class="item-name">{sc.name}</span>
+                  <span class="badge high">High Confidence</span>
+                  <span class="badge loc">{sc.location}</span>
+                </div>
+                <span class="item-reason">{sc.reason}</span>
+                <code class="item-path">{sc.path}</code>
+              </div>
+              <span class="item-size">{sc.formatted_size}</span>
+            </label>
+          {/each}
+        </div>
+      {/if}
+    </section>
+
+    <!-- Orphaned Registry Keys -->
+    <section class="panel">
+      <div class="panel-head">
+        <KeyRound size={15} />
+        <h3>Orphaned Software Registry Keys ({(result.orphaned_registry_keys || []).length})</h3>
+      </div>
+
+      {#if (result.orphaned_registry_keys || []).length === 0}
+        <p class="empty-msg">No unmatched HKCU/HKLM Software registry keys detected.</p>
+      {:else}
+        <div class="list">
+          {#each result.orphaned_registry_keys as rk (rk.full_path)}
+            <label class="item-row {selectedRegKeys.has(rk.full_path) ? 'selected' : ''}">
+              <input
+                type="checkbox"
+                checked={selectedRegKeys.has(rk.full_path)}
+                onchange={() => toggleRegKey(rk.full_path)}
+              />
+              <div class="item-main">
+                <div class="item-top">
+                  <span class="item-name">{rk.subkey}</span>
+                  <span class="badge loc">{rk.hive}</span>
+                </div>
+                <span class="item-reason">{rk.reason}</span>
+                <code class="item-path">{rk.full_path}</code>
+              </div>
             </label>
           {/each}
         </div>
@@ -305,138 +347,12 @@
       {/if}
     </section>
   {/if}
-  {:else}
-    <div class="controls-card">
-      <div class="controls-copy">
-        <Trash2 size={18} class="text-cyan" />
-        <div>
-          <strong>App Uninstaller &amp; Instant Leftover Sweep</strong>
-          <p>
-            Run an app's official Windows uninstaller, then automatically scan AppData, ProgramData, and its install folder for leftover files.
-          </p>
-        </div>
-      </div>
-
-      <div class="controls-actions">
-        <div class="app-search-box">
-          <Search size={14} class="search-icon" />
-          <input type="text" placeholder="Search installed apps..." bind:value={appQuery} />
-        </div>
-        <button
-          type="button"
-          class="btn btn-ghost"
-          disabled={loadingApps}
-          onclick={() => loadInstalledApps(true)}
-        >
-          <RefreshCw size={14} class={loadingApps ? 'spin' : ''} />
-          <span>Refresh</span>
-        </button>
-      </div>
-    </div>
-
-    {#if uninstallError}
-      <div class="safety-note">
-        <AlertTriangle size={14} />
-        <span>{uninstallError}</span>
-      </div>
-    {/if}
-
-    {#if sweepAppName && !uninstallingAppId}
-      <section class="panel">
-        <div class="panel-head">
-          <Folder size={15} class="text-cyan" />
-          <h3>Leftovers Detected for {sweepAppName} ({sweepResults.length})</h3>
-          {#if selectedPaths.size > 0}
-            <div class="action-btns" style="margin-left: auto;">
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm"
-                disabled={isDeleting}
-                onclick={() => (confirmMode = 'recycle')}
-              >
-                <RotateCcw size={13} />
-                <span>Recycle ({formatBytes(selectedBytes)})</span>
-              </button>
-              <button
-                type="button"
-                class="btn btn-danger btn-sm"
-                disabled={isDeleting}
-                onclick={() => (confirmMode = 'permanent')}
-              >
-                <Trash2 size={13} />
-                <span>Delete Permanently</span>
-              </button>
-            </div>
-          {/if}
-        </div>
-        {#if sweepResults.length === 0}
-          <p class="empty-msg">No leftover folders were found for {sweepAppName}.</p>
-        {:else}
-          <div class="list">
-            {#each sweepResults as folder (folder.path)}
-              <label class="item-row">
-                <input
-                  type="checkbox"
-                  checked={selectedPaths.has(folder.path)}
-                  onchange={() => togglePath(folder.path)}
-                />
-                <div class="item-main">
-                  <div class="item-top">
-                    <span class="item-name">{folder.name}</span>
-                    <span class="badge loc">{folder.location}</span>
-                  </div>
-                  <span class="item-reason">{folder.path} · {folder.reason}</span>
-                </div>
-                <span class="item-size">{folder.formatted_size}</span>
-              </label>
-            {/each}
-          </div>
-        {/if}
-      </section>
-    {/if}
-
-    <section class="panel">
-      <div class="panel-head">
-        <PackageX size={15} class="text-cyan" />
-        <h3>Installed Applications ({filteredApps.length})</h3>
-      </div>
-      {#if loadingApps}
-        <p class="empty-msg">Reading Windows Uninstall registry...</p>
-      {:else if filteredApps.length === 0}
-        <p class="empty-msg">No installed applications match your filter.</p>
-      {:else}
-        <div class="list">
-          {#each filteredApps as app (app.id)}
-            <div class="item-row">
-              <div class="item-main">
-                <span class="item-name">{app.name}</span>
-                <span class="item-reason">
-                  {app.publisher || 'Unknown publisher'}{app.version ? ` · v${app.version}` : ''}
-                </span>
-              </div>
-              <button
-                type="button"
-                class="btn btn-danger btn-sm"
-                disabled={Boolean(uninstallingAppId)}
-                onclick={() => handleUninstallAndSweep(app)}
-              >
-                <Trash2 size={13} />
-                <span>
-                  {uninstallingAppId === app.id ? 'Uninstalling...' : 'Uninstall & Sweep'}
-                </span>
-              </button>
-            </div>
-          {/each}
-        </div>
-      {/if}
-    </section>
-  {/if}
 </div>
 
 <ConfirmModal
   open={Boolean(confirmMode)}
   title={confirmMode === 'permanent' ? 'Permanently Delete Selected Items?' : 'Move Selected Items to Recycle Bin?'}
-  message={`${selectedPaths.size} item${selectedPaths.size === 1 ? '' : 's'} totaling ${formatBytes(selectedBytes)} will be ${confirmMode === 'permanent' ? 'permanently deleted' : 'moved to the Recycle Bin'}.`}
+  message={`${totalSelectedCount} item${totalSelectedCount === 1 ? '' : 's'} (${formatBytes(selectedBytes)}${selectedRegKeys.size > 0 ? ` + ${selectedRegKeys.size} registry key(s)` : ''}) will be ${confirmMode === 'permanent' ? 'permanently deleted' : 'moved to the Recycle Bin'}.`}
   confirmLabel={confirmMode === 'permanent' ? 'Delete Permanently' : 'Move to Recycle Bin'}
   danger={confirmMode === 'permanent'}
   onCancel={() => (confirmMode = null)}
@@ -448,59 +364,6 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
-  }
-
-  .mode-tabs {
-    display: flex;
-    gap: 6px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    padding: 4px;
-    align-self: flex-start;
-  }
-
-  .mode-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 6px 12px;
-    border-radius: var(--radius-sm);
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 12.5px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .mode-btn.active {
-    background: var(--primary);
-    color: #fff;
-  }
-
-  .app-search-box {
-    position: relative;
-    display: flex;
-    align-items: center;
-  }
-
-  .app-search-box :global(.search-icon) {
-    position: absolute;
-    left: 10px;
-    color: var(--text-muted);
-    pointer-events: none;
-  }
-
-  .app-search-box input {
-    padding: 7px 10px 7px 30px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--bg-base);
-    color: var(--text-main);
-    font-size: 12.5px;
-    min-width: 220px;
-    outline: none;
   }
 
   .controls-card {
@@ -685,10 +548,39 @@
     word-break: break-all;
   }
 
+  .item-right {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
   .item-size {
     font-size: 12.5px;
     font-weight: 700;
     color: var(--cyan);
     flex-shrink: 0;
+  }
+
+  .btn-ignore {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .btn-ignore:hover {
+    color: var(--text-main);
+    border-color: var(--primary);
+    background: var(--primary-soft);
   }
 </style>

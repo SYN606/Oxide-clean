@@ -19,12 +19,44 @@
   let scheduleMsg = $state('');
   let scheduleErr = $state('');
 
+  const themes = [
+    { id: 'cyan', label: 'Obsidian Cyan', color: '#3b82f6' },
+    { id: 'violet', label: 'Midnight Violet', color: '#8b5cf6' },
+    { id: 'emerald', label: 'Emerald Matrix', color: '#10b981' },
+    { id: 'amber', label: 'Amber Oxide', color: '#f59e0b' },
+  ];
+
+  function updateTheme(themeId) {
+    onSaveSettings({ ...settings, theme: themeId });
+  }
+
   function updateAge(hours) {
     onSaveSettings({ ...settings, temp_min_age_hours: Number(hours) });
   }
 
+  function updateLargeMin(mb) {
+    onSaveSettings({ ...settings, large_file_min_mb: Number(mb) });
+  }
+
+  function toggleHideEmpty() {
+    onSaveSettings({ ...settings, hide_empty_items: !settings.hide_empty_items });
+  }
+
   function toggleMinimizeToTray() {
     onSaveSettings({ ...settings, minimize_to_tray: !settings.minimize_to_tray });
+  }
+
+  async function toggleLaunchAtStartup() {
+    const next = !settings.launch_at_startup;
+    scheduleMsg = '';
+    scheduleErr = '';
+    try {
+      const msg = await callBackend('set_launch_at_startup', { enabled: next });
+      scheduleMsg = msg;
+      onSaveSettings({ ...settings, launch_at_startup: next });
+    } catch (err) {
+      scheduleErr = String(err);
+    }
   }
 
   async function updateSchedule(enabled, frequency) {
@@ -90,6 +122,25 @@
 
     <div class="setting-row">
       <div class="setting-info">
+        <strong>Color Theme</strong>
+        <span>Customize the accent and surface palette across the entire app.</span>
+      </div>
+      <div class="theme-pills">
+        {#each themes as t}
+          <button
+            type="button"
+            class="theme-pill {(settings.theme || 'cyan') === t.id ? 'active' : ''}"
+            onclick={() => updateTheme(t.id)}
+          >
+            <i class="theme-dot" style="background: {t.color}"></i>
+            <span>{t.label}</span>
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div class="setting-info">
         <strong>Temporary File Age Guard</strong>
         <span>Skip recent files in User Temp and Windows Temp to protect active installers.</span>
       </div>
@@ -102,6 +153,52 @@
         <option value={24}>Older than 24 hours (Recommended)</option>
         <option value={168}>Older than 7 days</option>
       </select>
+    </div>
+
+    <div class="setting-row">
+      <div class="setting-info">
+        <strong>Hide Empty (0 B) Cleaner Rules</strong>
+        <span>Collapse rules with no detected junk out of the main cleaner grid by default.</span>
+      </div>
+      <button
+        type="button"
+        class="btn {settings.hide_empty_items ? 'btn-primary' : 'btn-ghost'}"
+        onclick={toggleHideEmpty}
+      >
+        {settings.hide_empty_items ? 'Hidden' : 'Visible'}
+      </button>
+    </div>
+
+    <div class="setting-row">
+      <div class="setting-info">
+        <strong>Default Large File Threshold</strong>
+        <span>Minimum file size pre-selected in the Large File Analyzer.</span>
+      </div>
+      <select
+        class="setting-select"
+        value={settings.large_file_min_mb}
+        onchange={(e) => updateLargeMin(e.target.value)}
+      >
+        <option value={50}>50 MB+</option>
+        <option value={100}>100 MB+ (Recommended)</option>
+        <option value={250}>250 MB+</option>
+        <option value={500}>500 MB+</option>
+        <option value={1024}>1 GB+</option>
+      </select>
+    </div>
+
+    <div class="setting-row">
+      <div class="setting-info">
+        <strong>Launch at Windows Startup</strong>
+        <span>Automatically start OxideClean when you sign in to Windows.</span>
+      </div>
+      <button
+        type="button"
+        class="btn {settings.launch_at_startup ? 'btn-primary' : 'btn-ghost'}"
+        onclick={toggleLaunchAtStartup}
+      >
+        {settings.launch_at_startup ? 'Enabled' : 'Disabled'}
+      </button>
     </div>
 
     <div class="setting-row">
@@ -273,6 +370,40 @@
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+
+  .theme-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+  }
+
+  .theme-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-base);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .theme-pill.active {
+    border-color: var(--primary);
+    background: var(--primary-soft);
+    color: var(--text-main);
+  }
+
+  .theme-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    display: inline-block;
   }
 
   .sched-msg {

@@ -7,8 +7,9 @@ mod tools;
 mod win_util;
 
 use analyzer::{
-    DuplicateScanResult, FolderSizeResult, InstalledAppEntry, LeftoversScanResult,
-    OrphanedAppFolder, SnapshotDiffResult, SystemFootprintResult,
+    AppDeepSweepResult, AppUninstallResult, DuplicateScanResult, FolderSizeResult,
+    InstalledAppEntry, LeftoverRegistryKey, LeftoversScanResult, SnapshotDiffResult,
+    SystemFootprintResult,
 };
 use cleaner::{
     CleanResult, DriveInfo, LargeFileScanResult, ScanResultItem, SystemStatus,
@@ -389,6 +390,13 @@ async fn set_cleanup_schedule(enabled: bool, frequency: String) -> Result<String
 }
 
 #[tauri::command]
+async fn set_launch_at_startup(enabled: bool) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || tools::set_launch_at_startup(enabled))
+        .await
+        .map_err(|e| format!("Startup update failed: {}", e))?
+}
+
+#[tauri::command]
 async fn get_installed_apps() -> Result<Vec<InstalledAppEntry>, String> {
     tauri::async_runtime::spawn_blocking(analyzer::get_installed_apps)
         .await
@@ -396,14 +404,30 @@ async fn get_installed_apps() -> Result<Vec<InstalledAppEntry>, String> {
 }
 
 #[tauri::command]
-async fn uninstall_app_and_scan_leftovers(
+async fn scan_app_deep_leftovers(
+    app_id: String,
+    app_name: String,
+    publisher: String,
+    install_location: String,
+) -> Result<AppDeepSweepResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        analyzer::scan_app_deep_leftovers(&app_id, &app_name, &publisher, &install_location)
+    })
+    .await
+    .map_err(|e| format!("Deep sweep failed: {}", e))
+}
+
+#[tauri::command]
+async fn uninstall_app_and_auto_clean(
+    app_id: String,
     uninstall_string: String,
     app_name: String,
     publisher: String,
     install_location: String,
-) -> Result<Vec<OrphanedAppFolder>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        analyzer::uninstall_app_and_scan_leftovers(
+) -> Result<AppUninstallResult, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        analyzer::uninstall_app_and_auto_clean(
+            &app_id,
             &uninstall_string,
             &app_name,
             &publisher,
@@ -411,7 +435,48 @@ async fn uninstall_app_and_scan_leftovers(
         )
     })
     .await
-    .map_err(|e| format!("Uninstaller failed: {}", e))?
+    .map_err(|e| format!("Uninstaller failed: {}", e))??;
+
+    if result.uninstalled && (result.files_removed > 0 || result.bytes_freed > 0) {
+        config::record_history_entry(
+            &format!("App Uninstaller ({})", result.app_name),
+            result.files_removed,
+            0,
+            result.bytes_freed,
+            result.formatted_freed.clone(),
+            result.removed_paths.clone(),
+        );
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+async fn delete_registry_keys(keys: Vec<LeftoverRegistryKey>) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || analyzer::delete_registry_keys(&keys))
+        .await
+        .map_err(|e| format!("Registry cleanup failed: {}", e))?
+}
+
+#[tauri::command]
+async fn ignore_leftover_path(path: String) -> Result<config::PersistedState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut state = config::load_state();
+        let trimmed = path.trim().to_string();
+        if !trimmed.is_empty()
+            && !state
+                .settings
+                .excluded_paths
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&trimmed))
+        {
+            state.settings.excluded_paths.push(trimmed);
+            config::save_state(&state)?;
+        }
+        Ok(state)
+    })
+    .await
+    .map_err(|e| format!("Failed to ignore path: {}", e))?
 }
 
 #[tauri::command]
@@ -549,7 +614,10 @@ pub fn run() {
             scan_duplicate_files,
             scan_leftovers,
             get_installed_apps,
-            uninstall_app_and_scan_leftovers,
+            scan_app_deep_leftovers,
+            uninstall_app_and_auto_clean,
+            delete_registry_keys,
+            ignore_leftover_path,
             delete_analyzed_paths,
             run_dism_cleanup,
             get_persisted_state,
@@ -569,6 +637,7 @@ pub fn run() {
             run_network_action,
             run_ssd_trim,
             set_cleanup_schedule,
+            set_launch_at_startup,
             get_system_footprint,
             capture_and_compare_snapshot
         ])

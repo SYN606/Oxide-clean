@@ -7,6 +7,10 @@ fn default_schedule_frequency() -> String {
     "WEEKLY".to_string()
 }
 
+fn default_theme() -> String {
+    "cyan".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     /// Skip files in temp directories modified within this many hours (0 = clean all)
@@ -26,6 +30,12 @@ pub struct AppSettings {
     /// Schedule frequency ("DAILY" or "WEEKLY")
     #[serde(default = "default_schedule_frequency")]
     pub scheduled_clean_frequency: String,
+    /// UI color theme ("cyan" | "violet" | "emerald" | "amber")
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Launch OxideClean automatically when signing in to Windows
+    #[serde(default)]
+    pub launch_at_startup: bool,
 }
 
 impl Default for AppSettings {
@@ -38,6 +48,8 @@ impl Default for AppSettings {
             minimize_to_tray: false,
             scheduled_clean_enabled: false,
             scheduled_clean_frequency: default_schedule_frequency(),
+            theme: default_theme(),
+            launch_at_startup: false,
         }
     }
 }

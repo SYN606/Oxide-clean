@@ -1,3 +1,21 @@
+# OxideClean v1.6.0 — Release Notes
+
+**Release Date:** December 30, 2026  
+**Platform:** Windows 10 / 11 (`x86_64`)  
+**Packages:** `OxideClean-Setup.exe` (Installer) · `oxide-clean.exe` (Portable)
+
+### What's New in v1.6.0
+
+- **Theme System & Redesigned Navigation:** Added 4 color themes (**Cyan**, **Violet**, **Emerald**, **Amber**), a grouped collapsible sidebar (**Clean & Boost**, **Storage & Apps**, **System**), and expanded **Settings & History** options (default large-file threshold, hide empty `0 B` toggle, launch at Windows startup).
+- **Unified Apps & Leftovers Hub:** Merged App Uninstaller & Auto-Sweep with App Leftovers & Old Installers into one hub with app icons, descriptions, and multi-app uninstall support.
+- **Smarter & More Accurate App Leftovers:**
+  - Reduces false positives by cross-checking running processes, Windows Startup entries, `App Paths`, and Start Menu `.lnk` names, plus splitting reverse-DNS and hyphenated folder names (e.g., `app.concat.editor`, `com.squirrel.Discord`).
+  - Scans `AppData\LocalLow`, detects broken Desktop/Start Menu `.lnk` shortcuts, and surfaces orphaned `HKCU\Software` / `HKLM\SOFTWARE` registry keys.
+  - Marks 90+ day untouched, empty, and updater/cache/crashdump folders as **High** confidence and adds one-click **Ignore** to permanently exclude paths.
+- **Storage Analyzer & Installer Upgrades:** Added a multi-drive storage summary bar in Storage Analyzer and an NSIS component selection page in `OxideClean-Setup.exe` (Core, Start Menu Shortcuts, Desktop Shortcut, Launch on Windows Startup).
+
+---
+
 # OxideClean v1.0.0 — Release Notes
 
 **Release Date:** December 14, 2026  

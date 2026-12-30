@@ -18,8 +18,40 @@ pub struct InstalledAppEntry {
     pub name: String,
     pub version: String,
     pub publisher: String,
+    pub description: String,
+    pub icon_data_url: Option<String>,
     pub uninstall_string: String,
     pub install_location: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUninstallResult {
+    pub app_name: String,
+    pub uninstalled: bool,
+    pub message: String,
+    pub files_removed: u64,
+    pub bytes_freed: u64,
+    pub formatted_freed: String,
+    pub registry_keys_removed: usize,
+    pub removed_paths: Vec<String>,
+    pub removed_registry_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeftoverRegistryKey {
+    pub hive: String,
+    pub subkey: String,
+    pub full_path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppDeepSweepResult {
+    pub app_name: String,
+    pub leftover_folders: Vec<OrphanedAppFolder>,
+    pub leftover_registry_keys: Vec<LeftoverRegistryKey>,
+    pub total_bytes: u64,
+    pub formatted_total: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +129,10 @@ pub struct LeftoversScanResult {
     pub installed_apps_count: usize,
     pub orphaned_folders: Vec<OrphanedAppFolder>,
     pub stale_downloads: Vec<StaleDownloadItem>,
+    #[serde(default)]
+    pub broken_shortcuts: Vec<OrphanedAppFolder>,
+    #[serde(default)]
+    pub orphaned_registry_keys: Vec<LeftoverRegistryKey>,
     pub total_orphaned_bytes: u64,
     pub formatted_orphaned: String,
     pub total_stale_bytes: u64,
@@ -502,7 +538,6 @@ fn is_safelisted_folder(normalized_name: &str) -> bool {
 fn collect_installed_app_tokens() -> (usize, Vec<String>) {
     use crate::win_util::to_wide;
     use crate::win_util::win32_reg::*;
-    const HKEY_CURRENT_USER: HKEY = 0x80000001usize as HKEY;
 
     let mut tokens: HashSet<String> = HashSet::new();
     let mut app_count = 0usize;
@@ -610,6 +645,97 @@ fn collect_installed_app_tokens() -> (usize, Vec<String>) {
         }
     }
 
+    // Include HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths .exe names
+    let app_paths_w = to_wide("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths");
+    let mut h_app_paths: HKEY = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, app_paths_w.as_ptr(), 0, KEY_READ, &mut h_app_paths) }
+        == ERROR_SUCCESS
+    {
+        let mut idx = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    h_app_paths,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                break;
+            }
+            idx += 1;
+            let exe_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let stem = exe_name.trim_end_matches(".exe").trim_end_matches(".EXE");
+            let norm = normalize_app_token(stem);
+            if norm.len() >= 3 {
+                tokens.insert(norm);
+            }
+        }
+        unsafe {
+            RegCloseKey(h_app_paths);
+        }
+    }
+
+    // Include currently running processes to avoid false positives on portable/background apps
+    for proc in crate::optimizer::get_running_processes() {
+        let stem = proc.name.trim_end_matches(".exe").trim_end_matches(".EXE");
+        let norm = normalize_app_token(stem);
+        if norm.len() >= 3 {
+            tokens.insert(norm);
+        }
+    }
+
+    // Include Windows Startup entries
+    for entry in crate::optimizer::get_startup_apps() {
+        let norm_name = normalize_app_token(&entry.name);
+        if norm_name.len() >= 3 {
+            tokens.insert(norm_name);
+        }
+        let cmd_trimmed = entry.command.trim();
+        let exe_part = if let Some(rest) = cmd_trimmed.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else {
+            cmd_trimmed.split_whitespace().next().unwrap_or("")
+        };
+        if let Some(stem) = Path::new(exe_part).file_stem() {
+            let norm_stem = normalize_app_token(&stem.to_string_lossy());
+            if norm_stem.len() >= 3 {
+                tokens.insert(norm_stem);
+            }
+        }
+    }
+
+    // Include Start Menu shortcut names (handles portable apps & custom launchers)
+    let mut sm_roots = Vec::new();
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        sm_roots.push(PathBuf::from(roaming).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    if let Ok(pd) = std::env::var("PROGRAMDATA") {
+        sm_roots.push(PathBuf::from(pd).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    for sm in sm_roots {
+        if sm.is_dir() {
+            for entry in WalkDir::new(&sm).max_depth(3).into_iter().flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
+                    if let Some(stem) = p.file_stem() {
+                        let norm = normalize_app_token(&stem.to_string_lossy());
+                        if norm.len() >= 3 {
+                            tokens.insert(norm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     (app_count, tokens.into_iter().collect())
 }
 
@@ -625,9 +751,35 @@ pub fn folder_matches_installed(folder_name: &str, installed_tokens: &[String]) 
     }
     // Strip common "-updater" suffix when matching
     let base = norm.strip_suffix("updater").unwrap_or(&norm);
-    installed_tokens.iter().any(|tok| {
+    if installed_tokens.iter().any(|tok| {
         tok == &norm || tok == base || (base.len() >= 4 && (tok.contains(base) || base.contains(tok.as_str())))
-    })
+    }) {
+        return true;
+    }
+
+    // Split reverse-DNS and hyphenated/underscored folder names (e.g. app.concat.editor, com.squirrel.Discord)
+    const GENERIC_SEGMENTS: &[&str] = &[
+        "app", "com", "org", "net", "io", "dev", "www", "editor", "client", "desktop",
+        "server", "helper", "service", "updater", "update", "setup", "installer",
+        "win32", "win64", "x64", "x86", "v1", "v2", "squirrel", "electron",
+    ];
+    for seg in folder_name.split(['.', '-', '_']) {
+        let seg_norm = normalize_app_token(seg);
+        if seg_norm.len() < 3 || GENERIC_SEGMENTS.contains(&seg_norm.as_str()) {
+            continue;
+        }
+        if is_safelisted_folder(&seg_norm) {
+            return true;
+        }
+        if installed_tokens.iter().any(|tok| {
+            tok == &seg_norm
+                || (seg_norm.len() >= 4 && (tok.contains(&seg_norm) || seg_norm.contains(tok.as_str())))
+        }) {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn collect_app_data_roots() -> Vec<(&'static str, PathBuf)> {
@@ -689,6 +841,9 @@ pub fn scan_leftovers_and_stale_downloads(
         let l = PathBuf::from(&local);
         scan_roots.push(("AppData\\Local", l.clone()));
         scan_roots.push(("AppData\\Local\\Programs", l.join("Programs")));
+        if let Some(app_data) = l.parent() {
+            scan_roots.push(("AppData\\LocalLow", app_data.join("LocalLow")));
+        }
     }
     if let Ok(roaming) = std::env::var("APPDATA") {
         scan_roots.push(("AppData\\Roaming", PathBuf::from(roaming)));
@@ -719,12 +874,31 @@ pub fn scan_leftovers_and_stale_downloads(
                 }
 
                 let (size_bytes, file_count, latest_mod) = dir_size_stats(&p);
+                let now_unix = SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let age_days = if latest_mod > 0 && now_unix > latest_mod {
+                    (now_unix - latest_mod) / 86400
+                } else {
+                    0
+                };
 
                 let lower = name.to_lowercase();
                 let (confidence, reason) = if file_count == 0 {
                     ("High".to_string(), "Empty directory with no matching installed app".to_string())
-                } else if lower.ends_with("-updater") || lower.contains("cache") || lower.contains("temp") {
-                    ("High".to_string(), "Updater/cache directory with no matching installed app".to_string())
+                } else if lower.ends_with("-updater")
+                    || lower.contains("squirreltemp")
+                    || lower.contains("crashdumps")
+                    || lower.contains("cache")
+                    || lower.contains("temp")
+                {
+                    ("High".to_string(), "Updater/cache/crashdump directory with no matching installed app".to_string())
+                } else if age_days >= 90 {
+                    (
+                        "High".to_string(),
+                        format!("Untouched for {} days with no matching installed app", age_days),
+                    )
                 } else {
                     ("Medium".to_string(), "No matching app found in Windows Uninstall registry".to_string())
                 };
@@ -795,6 +969,18 @@ pub fn scan_leftovers_and_stale_downloads(
 
     stale_downloads.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
 
+    let broken_shortcuts = if !cancel.load(Ordering::Relaxed) {
+        scan_broken_shortcuts(excluded_paths, cancel)
+    } else {
+        Vec::new()
+    };
+
+    let orphaned_registry_keys = if !cancel.load(Ordering::Relaxed) {
+        scan_orphaned_registry_keys(&installed_tokens)
+    } else {
+        Vec::new()
+    };
+
     let total_orphaned_bytes: u64 = orphaned_folders.iter().map(|f| f.size_bytes).sum();
     let total_stale_bytes: u64 = stale_downloads.iter().map(|f| f.size_bytes).sum();
 
@@ -802,6 +988,8 @@ pub fn scan_leftovers_and_stale_downloads(
         installed_apps_count,
         orphaned_folders,
         stale_downloads,
+        broken_shortcuts,
+        orphaned_registry_keys,
         total_orphaned_bytes,
         formatted_orphaned: format_bytes(total_orphaned_bytes),
         total_stale_bytes,
@@ -811,10 +999,207 @@ pub fn scan_leftovers_and_stale_downloads(
 }
 
 #[cfg(target_os = "windows")]
+fn scan_broken_shortcuts(excluded_paths: &[String], cancel: &AtomicBool) -> Vec<OrphanedAppFolder> {
+    let mut shortcut_roots: Vec<(&str, PathBuf)> = Vec::new();
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        shortcut_roots.push(("Desktop", PathBuf::from(&home).join("Desktop")));
+    }
+    if let Ok(public) = std::env::var("PUBLIC") {
+        shortcut_roots.push(("Public Desktop", PathBuf::from(&public).join("Desktop")));
+    }
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        shortcut_roots.push((
+            "Start Menu (User)",
+            PathBuf::from(&roaming).join("Microsoft\\Windows\\Start Menu\\Programs"),
+        ));
+    }
+    if let Ok(pd) = std::env::var("PROGRAMDATA") {
+        shortcut_roots.push((
+            "Start Menu (All Users)",
+            PathBuf::from(&pd).join("Microsoft\\Windows\\Start Menu\\Programs"),
+        ));
+    }
+
+    let mut lnk_entries: Vec<(String, PathBuf)> = Vec::new();
+    for (label, root) in shortcut_roots {
+        if cancel.load(Ordering::Relaxed) || !root.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(&root).max_depth(3).into_iter().flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("lnk"))
+                    .unwrap_or(false)
+                && !is_path_excluded(p, excluded_paths)
+            {
+                lnk_entries.push((label.to_string(), p.to_path_buf()));
+                if lnk_entries.len() >= 250 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if lnk_entries.is_empty() || cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+
+    // Resolve .lnk TargetPath values in a single PowerShell WScript.Shell batch
+    let paths_joined: String = lnk_entries
+        .iter()
+        .map(|(_, p)| p.to_string_lossy().replace('\'', "''"))
+        .collect::<Vec<_>>()
+        .join("','");
+    let ps_script = format!(
+        "$sh = New-Object -ComObject WScript.Shell; @('{}') | ForEach-Object {{ try {{ $sc = $sh.CreateShortcut($_); if ($sc.TargetPath) {{ Write-Output ($_ + '|' + $sc.TargetPath) }} }} catch {{}} }}",
+        paths_joined
+    );
+
+    let mut broken = Vec::new();
+    if let Ok(output) = crate::win_util::run_cmd_hidden(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &ps_script],
+    ) {
+        let loc_map: std::collections::HashMap<String, String> = lnk_entries
+            .into_iter()
+            .map(|(lbl, p)| (p.to_string_lossy().to_string(), lbl))
+            .collect();
+
+        for line in output.lines() {
+            let Some((lnk_path, target)) = line.split_once('|') else {
+                continue;
+            };
+            let target = target.trim();
+            if target.len() < 3 || target.as_bytes().get(1) != Some(&b':') {
+                continue;
+            }
+            let target_lower = target.to_lowercase();
+            if target_lower.starts_with("c:\\windows\\") {
+                continue;
+            }
+            if !Path::new(target).exists() {
+                let p = Path::new(lnk_path);
+                let meta = p.metadata().ok();
+                let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let last_modified_unix = meta
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let name = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| lnk_path.to_string());
+                let location = loc_map
+                    .get(lnk_path)
+                    .cloned()
+                    .unwrap_or_else(|| "Shortcut".to_string());
+                broken.push(OrphanedAppFolder {
+                    path: lnk_path.to_string(),
+                    name,
+                    location,
+                    size_bytes,
+                    formatted_size: format_bytes(size_bytes),
+                    file_count: 1,
+                    last_modified_unix,
+                    confidence: "High".to_string(),
+                    reason: format!("Broken shortcut — target missing: {}", target),
+                });
+            }
+        }
+    }
+
+    broken
+}
+
+#[cfg(not(target_os = "windows"))]
+fn scan_broken_shortcuts(_excluded_paths: &[String], _cancel: &AtomicBool) -> Vec<OrphanedAppFolder> {
+    Vec::new()
+}
+
+#[cfg(target_os = "windows")]
+fn scan_orphaned_registry_keys(installed_tokens: &[String]) -> Vec<LeftoverRegistryKey> {
+    use crate::win_util::to_wide;
+    use crate::win_util::win32_reg::*;
+
+    const REG_SAFE_KEYS: &[&str] = &[
+        "classes", "clients", "policies", "registeredapplications", "wow6432node",
+        "installedcomponents", "odbc", "khronos", "vulkan", "directx", "dotnet",
+        "windows", "systemcertificates", "appdatalow", "microsoft", "google",
+        "mozilla", "intel", "amd", "nvidia", "realtek", "qualcomm", "adobe",
+        "oracle", "java", "javasoft", "python", "nodejs", "rustlang", "git",
+        "valve", "steam", "epicgames",
+    ];
+
+    let mut keys = Vec::new();
+    let roots = [
+        (HKEY_CURRENT_USER, "Software", "HKCU"),
+        (HKEY_LOCAL_MACHINE, "SOFTWARE", "HKLM"),
+    ];
+
+    for (root, base_subkey, hive_label) in roots {
+        let sub_w = to_wide(base_subkey);
+        let mut h_root: HKEY = std::ptr::null_mut();
+        if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut h_root) } != ERROR_SUCCESS {
+            continue;
+        }
+        let mut idx = 0u32;
+        loop {
+            if keys.len() >= 60 {
+                break;
+            }
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    h_root,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                break;
+            }
+            idx += 1;
+            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let norm = normalize_app_token(&name);
+            if norm.len() < 3 || REG_SAFE_KEYS.contains(&norm.as_str()) {
+                continue;
+            }
+            if !folder_matches_installed(&name, installed_tokens) {
+                let subkey = format!("{}\\{}", base_subkey, name);
+                keys.push(LeftoverRegistryKey {
+                    hive: hive_label.to_string(),
+                    subkey: subkey.clone(),
+                    full_path: format!("{}\\{}", hive_label, subkey),
+                    reason: "No matching installed app or running process".to_string(),
+                });
+            }
+        }
+        unsafe {
+            RegCloseKey(h_root);
+        }
+    }
+
+    keys
+}
+
+#[cfg(not(target_os = "windows"))]
+fn scan_orphaned_registry_keys(_installed_tokens: &[String]) -> Vec<LeftoverRegistryKey> {
+    Vec::new()
+}
+
+#[cfg(target_os = "windows")]
 pub fn get_installed_apps() -> Vec<InstalledAppEntry> {
     use crate::win_util::to_wide;
     use crate::win_util::win32_reg::*;
-    const HKEY_CURRENT_USER: HKEY = 0x80000001usize as HKEY;
 
     let mut apps = Vec::new();
     let mut seen = HashSet::new();
@@ -876,6 +1261,8 @@ pub fn get_installed_apps() -> Vec<InstalledAppEntry> {
                 let sys_comp = read_reg_string(h_app, "SystemComponent");
                 let version = read_reg_string(h_app, "DisplayVersion").unwrap_or_default();
                 let publisher = read_reg_string(h_app, "Publisher").unwrap_or_default();
+                let description = read_reg_string(h_app, "Comments").unwrap_or_default();
+                let display_icon = read_reg_string(h_app, "DisplayIcon").unwrap_or_default();
                 let install_location = read_reg_string(h_app, "InstallLocation").unwrap_or_default();
 
                 unsafe {
@@ -894,11 +1281,24 @@ pub fn get_installed_apps() -> Vec<InstalledAppEntry> {
                     }
                     let dedup_key = format!("{}|{}", name.to_lowercase(), version.to_lowercase());
                     if seen.insert(dedup_key) {
+                        let icon_data_url = crate::win_util::extract_icon_data_url(&display_icon)
+                            .or_else(|| {
+                                parse_uninstall_command(&uninst).and_then(|(exe, _)| {
+                                    if exe.to_ascii_lowercase().contains("msiexec") {
+                                        None
+                                    } else {
+                                        crate::win_util::extract_icon_data_url(&exe)
+                                    }
+                                })
+                            });
+
                         apps.push(InstalledAppEntry {
                             id: format!("{}:{}", scope, key_id),
                             name,
                             version,
                             publisher,
+                            description,
+                            icon_data_url,
                             uninstall_string: uninst,
                             install_location,
                         });
@@ -921,36 +1321,64 @@ pub fn get_installed_apps() -> Vec<InstalledAppEntry> {
     Vec::new()
 }
 
-pub fn uninstall_app_and_scan_leftovers(
-    uninstall_string: &str,
-    app_name: &str,
-    publisher: &str,
-    install_location: &str,
-) -> Result<Vec<OrphanedAppFolder>, String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let status = std::process::Command::new("cmd")
-            .args(["/S", "/C", uninstall_string])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .map_err(|e| format!("Failed to launch uninstaller: {}", e))?;
+/// Split a Windows `UninstallString` into `(executable, args)` safely without shell metacharacter issues.
+pub fn parse_uninstall_command(raw: &str) -> Option<(String, Vec<String>)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
 
-        if !status.success() {
-            return Err(format!(
-                "Uninstaller exited with status {}.",
-                status.code().unwrap_or(-1)
-            ));
+    let (exe, rest) = if let Some(stripped) = s.strip_prefix('"') {
+        let end = stripped.find('"')?;
+        (stripped[..end].trim().to_string(), stripped[end + 1..].trim())
+    } else if let Some(idx) = s.to_ascii_lowercase().find(".exe") {
+        let end = idx + 4;
+        (s[..end].trim().to_string(), s[end..].trim())
+    } else {
+        let mut parts = s.splitn(2, char::is_whitespace);
+        let first = parts.next()?.trim().to_string();
+        let tail = parts.next().unwrap_or("").trim();
+        (first, tail)
+    };
+
+    if exe.is_empty() {
+        return None;
+    }
+
+    let mut args = Vec::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut tok = String::new();
+        if ch == '"' {
+            chars.next();
+            for c in chars.by_ref() {
+                if c == '"' {
+                    break;
+                }
+                tok.push(c);
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                tok.push(c);
+                chars.next();
+            }
+        }
+        if !tok.is_empty() {
+            args.push(tok);
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = uninstall_string;
-        return Err("Only supported on Windows".to_string());
-    }
+    Some((exe, args))
+}
 
+fn build_app_match_tokens(app_name: &str, publisher: &str) -> HashSet<String> {
     let mut match_tokens = HashSet::new();
     let app_norm = normalize_app_token(app_name);
     if app_norm.len() >= 3 {
@@ -966,14 +1394,224 @@ pub fn uninstall_app_and_scan_leftovers(
     if pub_norm.len() >= 4 {
         match_tokens.insert(pub_norm);
     }
+    match_tokens
+}
 
+fn token_matches_name(name: &str, match_tokens: &HashSet<String>) -> bool {
+    let norm = normalize_app_token(name);
+    if norm.len() < 3 || is_safelisted_folder(&norm) {
+        return false;
+    }
+    match_tokens
+        .iter()
+        .any(|t| norm == *t || (t.len() >= 5 && norm.contains(t)))
+}
+
+#[cfg(target_os = "windows")]
+fn collect_deep_scan_roots() -> Vec<(String, PathBuf)> {
+    let mut roots: Vec<(String, PathBuf)> = collect_app_data_roots()
+        .into_iter()
+        .map(|(l, p)| (l.to_string(), p))
+        .collect();
+
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let prog = PathBuf::from(&local).join("Programs");
+        if prog.is_dir() {
+            roots.push(("AppData\\Local\\Programs".to_string(), prog));
+        }
+    }
+    if let Ok(user) = std::env::var("USERPROFILE") {
+        let u = PathBuf::from(&user);
+        roots.push(("UserProfile".to_string(), u.clone()));
+        for sub in ["Documents", "Desktop", "Downloads"] {
+            let p = u.join(sub);
+            if p.is_dir() {
+                roots.push((format!("User\\{}", sub), p));
+            }
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let sm = PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs");
+        if sm.is_dir() {
+            roots.push(("Start Menu (User)".to_string(), sm));
+        }
+    }
+    if let Ok(pd) = std::env::var("PROGRAMDATA") {
+        let sm = PathBuf::from(pd).join("Microsoft\\Windows\\Start Menu\\Programs");
+        if sm.is_dir() {
+            roots.push(("Start Menu (All Users)".to_string(), sm));
+        }
+    }
+    for pf_var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(pf) = std::env::var(pf_var) {
+            let p = PathBuf::from(pf);
+            if p.is_dir() {
+                roots.push((pf_var.to_string(), p));
+            }
+        }
+    }
+    if let Ok(tmp) = std::env::var("TEMP") {
+        let p = PathBuf::from(tmp);
+        if p.is_dir() {
+            roots.push(("Temp".to_string(), p));
+        }
+    }
+    for d in get_all_drives_info() {
+        let root_p = PathBuf::from(&d.drive);
+        if root_p.is_dir() {
+            roots.push((format!("Drive {}", d.drive), root_p.clone()));
+            let sw = root_p.join("software");
+            if sw.is_dir() {
+                roots.push((format!("{}software", d.drive), sw));
+            }
+        }
+    }
+    roots
+}
+
+#[cfg(not(target_os = "windows"))]
+fn collect_deep_scan_roots() -> Vec<(String, PathBuf)> {
+    collect_app_data_roots()
+        .into_iter()
+        .map(|(l, p)| (l.to_string(), p))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn scan_app_registry_leftovers(
+    app_id: &str,
+    app_name: &str,
+    match_tokens: &HashSet<String>,
+) -> Vec<LeftoverRegistryKey> {
+    use crate::win_util::to_wide;
+    use crate::win_util::win32_reg::*;
+
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+
+    // Check if the Uninstall entry itself is still present
+    if let Some((scope, key_id)) = app_id.split_once(':') {
+        let (hive_root, base_sub) = match scope {
+            "HKLM" => (
+                HKEY_LOCAL_MACHINE,
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+            ),
+            "HKLM32" => (
+                HKEY_LOCAL_MACHINE,
+                "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+            ),
+            "HKCU" => (
+                HKEY_CURRENT_USER,
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+            ),
+            _ => (std::ptr::null_mut(), ""),
+        };
+        if !hive_root.is_null() {
+            let subkey = format!("{}\\{}", base_sub, key_id);
+            let sub_w = to_wide(&subkey);
+            let mut h_key: HKEY = std::ptr::null_mut();
+            if unsafe { RegOpenKeyExW(hive_root, sub_w.as_ptr(), 0, KEY_READ, &mut h_key) }
+                == ERROR_SUCCESS
+            {
+                unsafe { RegCloseKey(h_key) };
+                let full_path = format!("{}\\{}", scope, subkey);
+                if seen.insert(full_path.to_lowercase()) {
+                    found.push(LeftoverRegistryKey {
+                        hive: scope.to_string(),
+                        subkey,
+                        full_path,
+                        reason: format!("Uninstall registry entry for {}", app_name),
+                    });
+                }
+            }
+        }
+    }
+
+    let reg_roots = [
+        ("HKCU", HKEY_CURRENT_USER, "Software"),
+        ("HKLM", HKEY_LOCAL_MACHINE, "SOFTWARE"),
+        ("HKLM", HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node"),
+    ];
+
+    for (hive_name, root, base_sub) in reg_roots {
+        let sub_w = to_wide(base_sub);
+        let mut h_parent: HKEY = std::ptr::null_mut();
+        if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut h_parent) }
+            != ERROR_SUCCESS
+        {
+            continue;
+        }
+
+        let mut idx = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    h_parent,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                break;
+            }
+            idx += 1;
+            let key_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            if !token_matches_name(&key_name, match_tokens) {
+                continue;
+            }
+            let subkey = format!("{}\\{}", base_sub, key_name);
+            let full_path = format!("{}\\{}", hive_name, subkey);
+            if seen.insert(full_path.to_lowercase()) {
+                found.push(LeftoverRegistryKey {
+                    hive: hive_name.to_string(),
+                    subkey,
+                    full_path,
+                    reason: format!("Registry key matching {}", app_name),
+                });
+            }
+        }
+
+        unsafe {
+            RegCloseKey(h_parent);
+        }
+    }
+
+    found
+}
+
+#[cfg(not(target_os = "windows"))]
+fn scan_app_registry_leftovers(
+    _app_id: &str,
+    _app_name: &str,
+    _match_tokens: &HashSet<String>,
+) -> Vec<LeftoverRegistryKey> {
+    Vec::new()
+}
+
+pub fn scan_app_deep_leftovers(
+    app_id: &str,
+    app_name: &str,
+    publisher: &str,
+    install_location: &str,
+) -> AppDeepSweepResult {
+    let match_tokens = build_app_match_tokens(app_name, publisher);
     let mut leftovers = Vec::new();
     let mut seen_paths = HashSet::new();
 
     if !install_location.trim().is_empty() {
         let loc_path = PathBuf::from(install_location.trim());
         if loc_path.is_dir() {
-            let key = loc_path.to_string_lossy().to_lowercase();
+            let key = loc_path
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_lowercase();
             if seen_paths.insert(key) {
                 let (size_bytes, file_count, latest_mod) = dir_size_stats(&loc_path);
                 if size_bytes > 0 || file_count > 0 {
@@ -989,58 +1627,250 @@ pub fn uninstall_app_and_scan_leftovers(
                         file_count,
                         last_modified_unix: latest_mod,
                         confidence: "High".to_string(),
-                        reason: format!("Remaining install folder after uninstalling {}", app_name),
+                        reason: format!("Install directory for {}", app_name),
                     });
                 }
             }
         }
     }
 
-    let roots = collect_app_data_roots();
-
-    for (label, root) in roots {
+    for (label, root) in collect_deep_scan_roots() {
         if let Ok(entries) = fs::read_dir(&root) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if !p.is_dir() {
-                    continue;
-                }
                 let name = entry.file_name().to_string_lossy().to_string();
-                let norm = normalize_app_token(&name);
-                if norm.len() < 3 || is_safelisted_folder(&name) {
+                let is_dir = p.is_dir();
+                let is_lnk = !is_dir
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("lnk"))
+                        .unwrap_or(false);
+
+                if !is_dir && !is_lnk {
                     continue;
                 }
-                let matches = match_tokens
-                    .iter()
-                    .any(|t| norm == *t || (t.len() >= 5 && norm.contains(t)));
-                if !matches {
+                let match_name = if is_lnk {
+                    p.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&name)
+                } else {
+                    &name
+                };
+                if !token_matches_name(match_name, &match_tokens) {
                     continue;
                 }
-                let key = p.to_string_lossy().to_lowercase();
+                let key = p
+                    .to_string_lossy()
+                    .trim_end_matches(['\\', '/'])
+                    .to_lowercase();
                 if !seen_paths.insert(key) {
                     continue;
                 }
-                let (size_bytes, file_count, latest_mod) = dir_size_stats(&p);
+
+                let (size_bytes, file_count, latest_mod) = if is_dir {
+                    dir_size_stats(&p)
+                } else {
+                    let meta = fs::metadata(&p).ok();
+                    let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let mtime = meta
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    (sz, 1, mtime)
+                };
                 if size_bytes == 0 && file_count == 0 {
                     continue;
                 }
                 leftovers.push(OrphanedAppFolder {
                     path: p.to_string_lossy().to_string(),
                     name,
-                    location: label.to_string(),
+                    location: label.clone(),
                     size_bytes,
                     formatted_size: format_bytes(size_bytes),
                     file_count,
                     last_modified_unix: latest_mod,
                     confidence: "High".to_string(),
-                    reason: format!("Leftover data folder matching {}", app_name),
+                    reason: if is_lnk {
+                        format!("Shortcut matching {}", app_name)
+                    } else {
+                        format!("Leftover folder matching {}", app_name)
+                    },
                 });
             }
         }
     }
 
     leftovers.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
-    Ok(leftovers)
+    let total_bytes: u64 = leftovers.iter().map(|f| f.size_bytes).sum();
+    let leftover_registry_keys = scan_app_registry_leftovers(app_id, app_name, &match_tokens);
+
+    AppDeepSweepResult {
+        app_name: app_name.to_string(),
+        leftover_folders: leftovers,
+        leftover_registry_keys,
+        total_bytes,
+        formatted_total: format_bytes(total_bytes),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_uninstall_entry_present(app_id: &str) -> bool {
+    use crate::win_util::to_wide;
+    use crate::win_util::win32_reg::*;
+
+    let Some((scope, key_id)) = app_id.split_once(':') else {
+        return false;
+    };
+    let (hive_root, base_sub) = match scope {
+        "HKLM" => (
+            HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        ),
+        "HKLM32" => (
+            HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        ),
+        "HKCU" => (
+            HKEY_CURRENT_USER,
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        ),
+        _ => return false,
+    };
+
+    let subkey = format!("{}\\{}", base_sub, key_id);
+    let sub_w = to_wide(&subkey);
+    let mut h_key: HKEY = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(hive_root, sub_w.as_ptr(), 0, KEY_READ, &mut h_key) } == ERROR_SUCCESS
+    {
+        unsafe { RegCloseKey(h_key) };
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_uninstall_entry_present(_app_id: &str) -> bool {
+    false
+}
+
+pub fn uninstall_app_and_auto_clean(
+    app_id: &str,
+    uninstall_string: &str,
+    app_name: &str,
+    publisher: &str,
+    install_location: &str,
+) -> Result<AppUninstallResult, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let status = if let Some((exe, args)) = parse_uninstall_command(uninstall_string) {
+            std::process::Command::new(exe)
+                .args(args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+        } else {
+            std::process::Command::new("cmd")
+                .args(["/S", "/C", uninstall_string])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+        }
+        .map_err(|e| format!("Failed to launch uninstaller: {}", e))?;
+
+        // Give Windows a brief moment to flush uninstall registry updates
+        std::thread::sleep(Duration::from_millis(350));
+
+        // Do NOT delete any entries if the app was not actually uninstalled
+        if is_uninstall_entry_present(app_id) || !status.success() {
+            return Ok(AppUninstallResult {
+                app_name: app_name.to_string(),
+                uninstalled: false,
+                message: format!(
+                    "{} was not uninstalled (cancelled or still installed). No leftover files or registry entries were deleted.",
+                    app_name
+                ),
+                files_removed: 0,
+                bytes_freed: 0,
+                formatted_freed: "0 B".to_string(),
+                registry_keys_removed: 0,
+                removed_paths: vec![],
+                removed_registry_keys: vec![],
+            });
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (uninstall_string, app_id);
+        return Err("Only supported on Windows".to_string());
+    }
+
+    let sweep = scan_app_deep_leftovers(app_id, app_name, publisher, install_location);
+    let paths: Vec<String> = sweep.leftover_folders.iter().map(|f| f.path.clone()).collect();
+    let reg_names: Vec<String> = sweep
+        .leftover_registry_keys
+        .iter()
+        .map(|k| k.full_path.clone())
+        .collect();
+
+    let clean_res = if !paths.is_empty() {
+        delete_paths_generic(&paths, true)
+    } else {
+        CleanResult {
+            files_removed: 0,
+            files_skipped: 0,
+            bytes_freed: 0,
+            formatted_freed: "0 B".to_string(),
+            cleaned_items: vec![],
+            skipped_items: vec![],
+            cancelled: false,
+        }
+    };
+
+    let reg_removed = if !sweep.leftover_registry_keys.is_empty() {
+        delete_registry_keys(&sweep.leftover_registry_keys).unwrap_or(0)
+    } else {
+        0
+    };
+
+    Ok(AppUninstallResult {
+        app_name: app_name.to_string(),
+        uninstalled: true,
+        message: format!(
+            "Uninstalled {} and automatically removed {} leftover path(s) ({}) and {} registry key(s).",
+            app_name, clean_res.files_removed, clean_res.formatted_freed, reg_removed
+        ),
+        files_removed: clean_res.files_removed,
+        bytes_freed: clean_res.bytes_freed,
+        formatted_freed: clean_res.formatted_freed,
+        registry_keys_removed: reg_removed,
+        removed_paths: paths,
+        removed_registry_keys: reg_names,
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub fn delete_registry_keys(keys: &[LeftoverRegistryKey]) -> Result<usize, String> {
+    use crate::win_util::win32_reg::delete_reg_tree;
+    let mut removed = 0usize;
+    let mut errors = Vec::new();
+    for k in keys {
+        match delete_reg_tree(&k.hive, &k.subkey) {
+            Ok(()) => removed += 1,
+            Err(e) => errors.push(e),
+        }
+    }
+    if removed == 0 && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    Ok(removed)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn delete_registry_keys(_keys: &[LeftoverRegistryKey]) -> Result<usize, String> {
+    Err("Only supported on Windows".to_string())
 }
 
 pub fn delete_paths_generic(paths: &[String], permanent: bool) -> CleanResult {
@@ -1484,10 +2314,18 @@ mod tests {
 
     #[test]
     fn test_orphaned_matching_and_safelist() {
-        let installed = vec!["mozillafirefox".to_string(), "vscode".to_string()];
+        let installed = vec![
+            "mozillafirefox".to_string(),
+            "vscode".to_string(),
+            "concat".to_string(),
+            "discord".to_string(),
+        ];
         assert!(folder_matches_installed("Microsoft", &installed));
         assert!(folder_matches_installed("Mozilla", &installed));
+        assert!(folder_matches_installed("app.concat.editor", &installed));
+        assert!(folder_matches_installed("com.squirrel.Discord", &installed));
         assert!(!folder_matches_installed("UninstalledAppXYZ", &installed));
+        assert!(!folder_matches_installed("com.example.GhostAppXYZ", &installed));
     }
 
     #[test]
@@ -1524,5 +2362,23 @@ mod tests {
         assert_eq!(deltas.len(), 1);
         assert_eq!(deltas[0].name, "pagefile.sys");
         assert_eq!(deltas[0].delta_formatted, "+2.00 GB");
+    }
+
+    #[test]
+    fn test_parse_uninstall_command() {
+        let (exe, args) =
+            parse_uninstall_command(r#""C:\Program Files\My App\unins000.exe" /SILENT /NORESTART"#)
+                .unwrap();
+        assert_eq!(exe, r"C:\Program Files\My App\unins000.exe");
+        assert_eq!(args, vec!["/SILENT", "/NORESTART"]);
+
+        let (exe2, args2) =
+            parse_uninstall_command(r"C:\Program Files\Foo & Bar\uninstall.exe /S").unwrap();
+        assert_eq!(exe2, r"C:\Program Files\Foo & Bar\uninstall.exe");
+        assert_eq!(args2, vec!["/S"]);
+
+        let (msi, msi_args) = parse_uninstall_command("MsiExec.exe /X{1234-5678}").unwrap();
+        assert_eq!(msi, "MsiExec.exe");
+        assert_eq!(msi_args, vec!["/X{1234-5678}"]);
     }
 }

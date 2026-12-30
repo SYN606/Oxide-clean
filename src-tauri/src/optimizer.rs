@@ -145,6 +145,7 @@ pub fn classify_service(name: &str) -> (&'static str, &'static str, bool) {
 #[cfg(target_os = "windows")]
 mod win32_opt {
     use super::*;
+    use crate::win_util::win32_reg::*;
     use std::os::windows::process::CommandExt;
 
     const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -199,7 +200,6 @@ mod win32_opt {
     }
 
     type HANDLE = *mut core::ffi::c_void;
-    type HKEY = *mut core::ffi::c_void;
     type ScHandle = *mut core::ffi::c_void;
 
     const TH32CS_SNAPPROCESS: u32 = 0x00000002;
@@ -212,13 +212,6 @@ mod win32_opt {
     const SC_ENUM_PROCESS_INFO: u32 = 0;
     const SERVICE_WIN32: u32 = 0x00000030;
     const SERVICE_STATE_ALL: u32 = 0x00000003;
-
-    const HKEY_CURRENT_USER: HKEY = 0x80000001usize as HKEY;
-    const HKEY_LOCAL_MACHINE: HKEY = 0x80000002usize as HKEY;
-    const KEY_READ: u32 = 0x20019;
-    const KEY_SET_VALUE: u32 = 0x0002;
-    const REG_BINARY: u32 = 3;
-    const ERROR_SUCCESS: i32 = 0;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -256,51 +249,6 @@ mod win32_opt {
             lpResumeHandle: *mut u32,
             pszGroupName: *const u16,
         ) -> i32;
-        fn RegOpenKeyExW(
-            hKey: HKEY,
-            lpSubKey: *const u16,
-            ulOptions: u32,
-            samDesired: u32,
-            phkResult: *mut HKEY,
-        ) -> i32;
-        fn RegCreateKeyExW(
-            hKey: HKEY,
-            lpSubKey: *const u16,
-            Reserved: u32,
-            lpClass: *const u16,
-            dwOptions: u32,
-            samDesired: u32,
-            lpSecurityAttributes: *const u8,
-            phkResult: *mut HKEY,
-            lpdwDisposition: *mut u32,
-        ) -> i32;
-        fn RegEnumValueW(
-            hKey: HKEY,
-            dwIndex: u32,
-            lpValueName: *mut u16,
-            lpcchValueName: *mut u32,
-            lpReserved: *mut u32,
-            lpType: *mut u32,
-            lpData: *mut u8,
-            lpcbData: *mut u32,
-        ) -> i32;
-        fn RegQueryValueExW(
-            hKey: HKEY,
-            lpValueName: *const u16,
-            lpReserved: *mut u32,
-            lpType: *mut u32,
-            lpData: *mut u8,
-            lpcbData: *mut u32,
-        ) -> i32;
-        fn RegSetValueExW(
-            hKey: HKEY,
-            lpValueName: *const u16,
-            Reserved: u32,
-            dwType: u32,
-            lpData: *const u8,
-            cbData: u32,
-        ) -> i32;
-        fn RegCloseKey(hKey: HKEY) -> i32;
     }
 
     unsafe fn ptr_to_string(ptr: *const u16) -> String {

@@ -7,6 +7,7 @@
     FolderTree,
     Copy,
     PackageX,
+    PackageMinus,
     Zap,
     Thermometer,
     Settings,
@@ -18,20 +19,26 @@
     AlertCircle,
     ChevronDown,
     ChevronRight,
+    Info,
+    PanelLeftClose,
+    PanelLeftOpen,
     X,
   } from 'lucide-svelte';
   import { callBackend, onBackendEvent, formatBytes } from './lib/tauri.js';
   import CleanerView from './components/CleanerView.svelte';
   import StorageAnalyzerView from './components/StorageAnalyzerView.svelte';
+  import AppsHubView from './components/AppsHubView.svelte';
   import OptimizerView from './components/OptimizerView.svelte';
   import MonitorView from './components/MonitorView.svelte';
   import SettingsHistoryView from './components/SettingsHistoryView.svelte';
+  import AboutView from './components/AboutView.svelte';
   import ConfirmModal from './components/ConfirmModal.svelte';
 
   // Main menu: 'cleaner' | 'optimizer' | 'monitor' | 'storage' | 'settings'
   let activeTab = $state('cleaner');
   let storageSubTab = $state('folders'); // 'folders' | 'large' | 'duplicates' | 'leftovers'
   let storageMenuOpen = $state(true);
+  let sidebarCollapsed = $state(false);
 
   let drives = $state([]);
   let systemStatus = $state({
@@ -49,6 +56,8 @@
       minimize_to_tray: false,
       scheduled_clean_enabled: false,
       scheduled_clean_frequency: 'WEEKLY',
+      theme: 'cyan',
+      launch_at_startup: false,
     },
     history: [],
     total_bytes_freed_ever: 0,
@@ -258,12 +267,18 @@
     { id: 'folders', label: 'Folder Analyzer', icon: FolderTree },
     { id: 'large', label: 'Large Files', icon: FolderSearch },
     { id: 'duplicates', label: 'Duplicate Files', icon: Copy },
-    { id: 'leftovers', label: 'App Leftovers', icon: PackageX },
   ];
+
+  $effect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.setAttribute('data-theme', persistedState.settings.theme || 'cyan');
+    }
+  });
 </script>
 
-<div class="shell">
+<div class="shell {sidebarCollapsed ? 'sidebar-collapsed' : ''}">
   <!-- Sidebar -->
+  {#if !sidebarCollapsed}
   <aside class="sidebar">
     <div class="brand">
       <div class="brand-mark">
@@ -273,9 +288,19 @@
         <h1>OxideClean</h1>
         <span>Windows Utility</span>
       </div>
+      <button
+        type="button"
+        class="sidebar-toggle-btn"
+        onclick={() => (sidebarCollapsed = true)}
+        title="Collapse sidebar"
+        aria-label="Collapse sidebar"
+      >
+        <PanelLeftClose size={16} />
+      </button>
     </div>
 
     <nav class="nav-list" aria-label="Main Navigation">
+      <span class="nav-section">Clean &amp; Boost</span>
       <button
         type="button"
         class="nav-item {activeTab === 'cleaner' ? 'active' : ''}"
@@ -309,6 +334,7 @@
         <span class="nav-label">Temp &amp; Load</span>
       </button>
 
+      <span class="nav-section">Storage &amp; Apps</span>
       <!-- Storage Analyzer Main Menu + Sub-Menu -->
       <div class="nav-group">
         <button
@@ -355,12 +381,33 @@
 
       <button
         type="button"
+        class="nav-item {activeTab === 'apps' ? 'active' : ''}"
+        title="Apps & Leftovers"
+        onclick={() => (activeTab = 'apps')}
+      >
+        <PackageMinus size={16} />
+        <span class="nav-label">Apps &amp; Leftovers</span>
+      </button>
+
+      <span class="nav-section">System</span>
+      <button
+        type="button"
         class="nav-item {activeTab === 'settings' ? 'active' : ''}"
         title="Settings & History"
         onclick={() => (activeTab = 'settings')}
       >
         <Settings size={16} />
         <span class="nav-label">Settings &amp; History</span>
+      </button>
+
+      <button
+        type="button"
+        class="nav-item {activeTab === 'about' ? 'active' : ''}"
+        title="About OxideClean"
+        onclick={() => (activeTab = 'about')}
+      >
+        <Info size={16} />
+        <span class="nav-label">About</span>
       </button>
     </nav>
 
@@ -372,7 +419,7 @@
       <div class="drives-list">
         {#each drives as d}
           {@const usedPct = Math.max(0, Math.min(100, 100 - d.percent_free)).toFixed(1)}
-          <div class="drive-mini {d.is_system ? 'sys' : ''}">
+          <div class="drive-mini {d.is_system ? 'sys' : ''}" title="{d.drive} — {d.free_formatted} free of {d.total_formatted}">
             <div class="drive-mini-top">
               <strong>{d.drive}</strong>
               <span>{d.free_formatted} free</span>
@@ -383,20 +430,29 @@
                 style="width: {usedPct}%"
               ></div>
             </div>
-            <div class="drive-mini-sub">
-              <span>{d.percent_free}% free</span>
-              <span>{d.total_formatted}</span>
-            </div>
           </div>
         {/each}
       </div>
     </div>
   </aside>
+  {/if}
 
   <!-- Main Workspace -->
   <div class="workspace">
     <header class="topbar">
-      <div class="topbar-title">
+      <div class="topbar-left">
+        {#if sidebarCollapsed}
+          <button
+            type="button"
+            class="sidebar-toggle-btn open"
+            onclick={() => (sidebarCollapsed = false)}
+            title="Show sidebar"
+            aria-label="Show sidebar"
+          >
+            <PanelLeftOpen size={17} />
+          </button>
+        {/if}
+        <div class="topbar-title">
         {#if activeTab === 'cleaner'}
           <h2>System &amp; Cache Cleaner</h2>
           <p>Universal cleanup across Windows temp files, browsers, apps, and dev caches</p>
@@ -408,11 +464,18 @@
           <p>Live 1s CPU load, memory pressure, NVIDIA GPU thermals, and ACPI sensors</p>
         {:else if activeTab === 'storage'}
           <h2>Storage Analyzer</h2>
-          <p>Inspect folder sizes, oversized files, duplicates, and uninstalled app leftovers</p>
+          <p>Inspect folder sizes, treemap breakdown, oversized files, and duplicates</p>
+        {:else if activeTab === 'apps'}
+          <h2>Apps &amp; Leftovers</h2>
+          <p>Uninstall programs with auto-sweep or clean orphaned app leftovers &amp; old installers</p>
+        {:else if activeTab === 'about'}
+          <h2>About OxideClean</h2>
+          <p>Version 1.6.0 · Open-source Windows Disk Cleaner &amp; System Optimizer</p>
         {:else}
           <h2>Settings &amp; Cleanup History</h2>
           <p>Configure safety filters, exclusions, DISM cleanup, and review recovered storage</p>
         {/if}
+        </div>
       </div>
 
       <div class="topbar-status">
@@ -484,6 +547,17 @@
           onFilesDeleted={handleLargeFilesDeleted}
           onToast={showToast}
         />
+      {:else if activeTab === 'apps'}
+        <AppsHubView
+          isAdmin={systemStatus.is_admin}
+          onDeleted={handleLargeFilesDeleted}
+          onToast={showToast}
+          onStateUpdated={(nextState) => {
+            persistedState = nextState;
+          }}
+        />
+      {:else if activeTab === 'about'}
+        <AboutView {systemStatus} />
       {:else}
         <SettingsHistoryView
           {persistedState}
@@ -569,15 +643,60 @@
     letter-spacing: -0.3px;
   }
 
+  .brand-text {
+    flex: 1;
+    min-width: 0;
+  }
+
   .brand-text span {
     font-size: 11px;
     color: var(--text-muted);
   }
 
+  .sidebar-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all 0.15s ease;
+  }
+
+  .sidebar-toggle-btn:hover {
+    color: var(--text-main);
+    border-color: var(--border-strong);
+    background: var(--bg-card-hover);
+  }
+
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+
   .nav-list {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 3px;
+    overflow-y: auto;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .nav-section {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.7px;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    padding: 8px 10px 2px;
   }
 
   .nav-group {

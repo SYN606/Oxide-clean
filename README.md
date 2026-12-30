@@ -1,4 +1,4 @@
-# OxideClean v1.5.0 — Universal Windows Disk & System Optimizer
+# OxideClean v1.6.0 — Universal Windows Disk & System Optimizer
 
 **OxideClean** is a fast, lightweight Windows disk cleaner, storage analyzer, and system optimizer built with **Rust**, **Tauri v2**, **Svelte 5**, and **Lucide Icons**, cross-compiled for Windows (`x86_64-pc-windows-gnu`) from WSL.
 
@@ -13,18 +13,20 @@
 - **Automatic Admin Elevation & System Tray:**
   - Release builds embed a Windows UAC `requireAdministrator` manifest for full access to protected system caches, services, SSD TRIM, and kernel memory lists.
   - System tray icon with **Open OxideClean**, **Quick Clean (Safe Caches)**, **Optimize RAM**, and **Quit**, plus **Minimize to Tray** and **Scheduled Background Cleanup** (`--silent-clean` via Windows Task Scheduler).
+- **Unified Apps & Leftovers Hub:**
+  - **App Uninstaller & Auto-Sweep:** Displays installed apps with icons and descriptions, supports multi-app uninstall queues, and automatically sweeps leftover files and registry entries after uninstallation.
+  - **Smart App Leftovers & Old Installers:** Scans `AppData\Local`, `AppData\LocalLow`, `AppData\Roaming`, and `ProgramData`, cross-checking against Uninstall registry keys, running processes, Startup apps, `App Paths`, and Start Menu shortcuts (with reverse-DNS/hyphenated token splitting). Also detects broken Desktop/Start Menu `.lnk` shortcuts, orphaned `HKCU\Software` / `HKLM\SOFTWARE` registry keys, 90+ day untouched folders, and supports one-click **Ignore** into exclusions.
 - **Storage Analyzer Suite:**
-  - **Folder Analyzer & Visual Treemap:** Interactive proportional treemap, drill-down folder sizing (`jwalk`), **Snapshot & Diff**, and **System Footprint** (including DISM WinSxS cleanup).
-  - **Large File Finder:** Scan any drive or directory for oversized files (`50 MB`–`1 GB+`) and move to Recycle Bin or permanently delete.
+  - **Folder Analyzer & Visual Treemap:** Interactive proportional treemap, multi-drive storage summary bar, drill-down folder sizing (`jwalk`), **Snapshot & Diff**, and **System Footprint** (including DISM WinSxS cleanup).
+  - **Large File Finder:** Scan any drive or directory for oversized files (`50 MB`–`1 GB+`) with configurable default threshold and move to Recycle Bin or permanently delete.
   - **Duplicate File Finder:** Size + partial-hash + full-hash deduplication.
-  - **App Leftovers & Uninstaller Sweep:** Cross-checks Windows Uninstall registry against `AppData`/`ProgramData` and launches an app's official uninstaller followed by an instant leftover sweep.
 - **RAM, Services & Network/Disk Optimizer:**
   - Parallel working-set trimming (`SeDebugPrivilege`) + kernel memory list flushing (`NtSetSystemInformation`).
   - Responsive **Running Apps** manager, **Startup Apps**, **Windows Services**, **Network & DNS Repair** (including `Flush DNS`, `Test Ping`, `Renew IP`, `Clear ARP`, `Reset Winsock`, `Reset TCP/IP`), active adapter inspection (with physical-first sorting & virtual adapter toggle), and **SSD Re-TRIM**.
 - **Live Hardware & Thermal Monitor:**
   - Real-time 1-second telemetry for CPU load, RAM usage, NVIDIA NVML GPU thermals & VRAM, Storage SMART / NVMe drive temperatures, LibreHardwareMonitor/OpenHardwareMonitor WMI sensors, network I/O, and top memory consumers.
-- **Safety Controls & History:**
-  - Configurable temp file age guard (`0h` / `24h` / `7d`), custom path exclusions, and persistent cleanup history in `%APPDATA%\OxideClean\state.json`.
+- **Themes, Settings & History:**
+  - 4 selectable UI themes (**Cyan**, **Violet**, **Emerald**, **Amber**), collapsible grouped sidebar, configurable temp file age guard (`0h` / `24h` / `7d`), hide empty `0 B` toggle, default large-file threshold, custom path exclusions, launch at Windows startup, and persistent cleanup history in `%APPDATA%\OxideClean\state.json`.
 
 ---
 
@@ -34,7 +36,7 @@
 Disk-Cleaner/
 ├── index.html               # Vite entry HTML
 ├── vite.config.js           # Vite + Svelte configuration (outputs to dist-ui/)
-├── installer.nsi            # NSIS Windows installer script (v1.5.0)
+├── installer.nsi            # NSIS Windows installer script (v1.6.0 with component selection)
 ├── LICENSE                  # Apache License 2.0
 ├── README.md                # Project documentation
 ├── RELEASE_NOTES.md         # Release notes
@@ -43,7 +45,7 @@ Disk-Cleaner/
 │   ├── app.css              # Theme tokens & shared styles
 │   ├── main.js              # Svelte mount entry
 │   ├── lib/tauri.js         # Tauri IPC & event listener wrapper
-│   └── components/          # Cleaner, StorageAnalyzer, Optimizer, Monitor, Settings/History views
+│   └── components/          # Cleaner, StorageAnalyzer, AppsHub, Optimizer, Monitor, Settings, About views
 ├── src-tauri/               # Native Rust Backend
 │   ├── src/
 │   │   ├── main.rs          # Windows GUI entry point

@@ -47,6 +47,8 @@
       if (procs) {
         topProcesses = procs.slice(0, 6);
       }
+    } catch (err) {
+      console.warn('Monitor poll failed:', err);
     } finally {
       isFetching = false;
     }

@@ -20,15 +20,15 @@ pub struct NetworkToolResult {
     pub output: String,
 }
 
+fn non_empty_or_dash(val: Option<String>) -> String {
+    val.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_string())
+}
+
 #[cfg(target_os = "windows")]
 mod win32_tools {
     use super::*;
-
-    fn non_empty_or_dash(val: Option<String>) -> String {
-        val.map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "-".to_string())
-    }
 
     pub fn get_network_adapters() -> Result<Vec<NetworkAdapterInfo>, String> {
         let ps = r#"
@@ -215,6 +215,20 @@ Get-NetIPConfiguration | Where-Object { $_.IPv4Address -ne $null -and $_.NetAdap
             Ok("Scheduled weekly background cleanup (Sundays at 03:00 AM).".to_string())
         }
     }
+
+    pub fn set_launch_at_startup(enabled: bool) -> Result<String, String> {
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Could not resolve executable path: {}", e))?;
+            let val = format!("\"{}\"", exe.display());
+            run_cmd_hidden("reg", &["add", key, "/v", "OxideClean", "/t", "REG_SZ", "/d", &val, "/f"])?;
+            Ok("OxideClean will now start with Windows.".to_string())
+        } else {
+            let _ = run_cmd_hidden("reg", &["delete", key, "/v", "OxideClean", "/f"]);
+            Ok("Removed OxideClean from Windows startup.".to_string())
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -230,6 +244,9 @@ mod win32_tools {
         Err("Only supported on Windows".to_string())
     }
     pub fn set_cleanup_schedule(_enabled: bool, _frequency: &str) -> Result<String, String> {
+        Err("Only supported on Windows".to_string())
+    }
+    pub fn set_launch_at_startup(_enabled: bool) -> Result<String, String> {
         Err("Only supported on Windows".to_string())
     }
 }
@@ -250,6 +267,10 @@ pub fn set_cleanup_schedule(enabled: bool, frequency: &str) -> Result<String, St
     win32_tools::set_cleanup_schedule(enabled, frequency)
 }
 
+pub fn set_launch_at_startup(enabled: bool) -> Result<String, String> {
+    win32_tools::set_launch_at_startup(enabled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +289,12 @@ mod tests {
         };
         assert!(!nic.is_virtual);
         assert_eq!(nic.gateway, "192.168.1.1");
+    }
+
+    #[test]
+    fn test_non_empty_or_dash() {
+        assert_eq!(non_empty_or_dash(None), "-");
+        assert_eq!(non_empty_or_dash(Some("   ".to_string())), "-");
+        assert_eq!(non_empty_or_dash(Some(" 1.1.1.1 ".to_string())), "1.1.1.1");
     }
 }

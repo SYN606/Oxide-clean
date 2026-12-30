@@ -132,6 +132,8 @@
       ]);
       if (ram) ramStatus = ram;
       if (procs) processes = procs;
+    } catch (err) {
+      console.warn('Optimizer poll failed:', err);
     } finally {
       isLoading = false;
     }

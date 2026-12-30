@@ -274,8 +274,11 @@ pub mod win32_reg {
     use super::to_wide;
 
     pub type HKEY = *mut core::ffi::c_void;
+    pub const HKEY_CURRENT_USER: HKEY = 0x80000001usize as HKEY;
     pub const HKEY_LOCAL_MACHINE: HKEY = 0x80000002usize as HKEY;
     pub const KEY_READ: u32 = 0x20019;
+    pub const KEY_SET_VALUE: u32 = 0x0002;
+    pub const REG_BINARY: u32 = 3;
     pub const ERROR_SUCCESS: i32 = 0;
 
     #[link(name = "advapi32")]
@@ -287,6 +290,17 @@ pub mod win32_reg {
             samDesired: u32,
             phkResult: *mut HKEY,
         ) -> i32;
+        pub fn RegCreateKeyExW(
+            hKey: HKEY,
+            lpSubKey: *const u16,
+            Reserved: u32,
+            lpClass: *const u16,
+            dwOptions: u32,
+            samDesired: u32,
+            lpSecurityAttributes: *const u8,
+            phkResult: *mut HKEY,
+            lpdwDisposition: *mut u32,
+        ) -> i32;
         pub fn RegEnumKeyExW(
             hKey: HKEY,
             dwIndex: u32,
@@ -297,6 +311,16 @@ pub mod win32_reg {
             lpcchClass: *mut u32,
             lpftLastWriteTime: *mut u8,
         ) -> i32;
+        pub fn RegEnumValueW(
+            hKey: HKEY,
+            dwIndex: u32,
+            lpValueName: *mut u16,
+            lpcchValueName: *mut u32,
+            lpReserved: *mut u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
+        ) -> i32;
         pub fn RegQueryValueExW(
             hKey: HKEY,
             lpValueName: *const u16,
@@ -305,7 +329,32 @@ pub mod win32_reg {
             lpData: *mut u8,
             lpcbData: *mut u32,
         ) -> i32;
+        pub fn RegSetValueExW(
+            hKey: HKEY,
+            lpValueName: *const u16,
+            Reserved: u32,
+            dwType: u32,
+            lpData: *const u8,
+            cbData: u32,
+        ) -> i32;
+        pub fn RegDeleteTreeW(hKey: HKEY, lpSubKey: *const u16) -> i32;
         pub fn RegCloseKey(hKey: HKEY) -> i32;
+    }
+
+    pub fn delete_reg_tree(hive_name: &str, subkey: &str) -> Result<(), String> {
+        let root = match hive_name {
+            "HKCU" => HKEY_CURRENT_USER,
+            "HKLM" | "HKLM32" => HKEY_LOCAL_MACHINE,
+            _ => return Err(format!("Unsupported registry hive: {}", hive_name)),
+        };
+        let sub_w = to_wide(subkey);
+        let rc = unsafe { RegDeleteTreeW(root, sub_w.as_ptr()) };
+        if rc == ERROR_SUCCESS || rc == 2 {
+            // 2 = ERROR_FILE_NOT_FOUND (already deleted)
+            Ok(())
+        } else {
+            Err(format!("RegDeleteTreeW failed for {}\\{} (code {})", hive_name, subkey, rc))
+        }
     }
 
     pub fn read_reg_string(hkey: HKEY, value_name: &str) -> Option<String> {
@@ -341,3 +390,252 @@ pub use imp::{
     enable_privilege, nt_memory_list_command, read_memory_status, run_cmd_hidden, to_wide,
     MEMORY_EMPTY_WORKING_SETS, MEMORY_FLUSH_MODIFIED_LIST, MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST,
 };
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+pub fn extract_icon_data_url(icon_spec: &str) -> Option<String> {
+    let trimmed = icon_spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (raw_path, icon_index) = if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end_q) = rest.find('"') {
+            let p = rest[..end_q].trim();
+            let tail = rest[end_q + 1..].trim().trim_start_matches(',').trim();
+            let idx = tail.parse::<i32>().unwrap_or(0);
+            (p, idx)
+        } else {
+            (rest, 0)
+        }
+    } else if let Some((p, idx_s)) = trimmed.rsplit_once(',') {
+        if let Ok(idx) = idx_s.trim().parse::<i32>() {
+            (p.trim(), idx)
+        } else {
+            (trimmed, 0)
+        }
+    } else {
+        (trimmed, 0)
+    };
+
+    if raw_path.is_empty() || !std::path::Path::new(raw_path).exists() {
+        return None;
+    }
+
+    type HICON = *mut core::ffi::c_void;
+    type HBITMAP = *mut core::ffi::c_void;
+    type HDC = *mut core::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ICONINFO {
+        f_icon: i32,
+        x_hotspot: u32,
+        y_hotspot: u32,
+        hbm_mask: HBITMAP,
+        hbm_color: HBITMAP,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BITMAP {
+        bm_type: i32,
+        bm_width: i32,
+        bm_height: i32,
+        bm_width_bytes: i32,
+        bm_planes: u16,
+        bm_bits_pixel: u16,
+        bm_bits: *mut core::ffi::c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BITMAPINFOHEADER {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ExtractIconExW(
+            lpszFile: *const u16,
+            nIconIndex: i32,
+            phiconLarge: *mut HICON,
+            phiconSmall: *mut HICON,
+            nIcons: u32,
+        ) -> u32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetIconInfo(hIcon: HICON, piconinfo: *mut ICONINFO) -> i32;
+        fn DestroyIcon(hIcon: HICON) -> i32;
+        fn GetDC(hWnd: *mut core::ffi::c_void) -> HDC;
+        fn ReleaseDC(hWnd: *mut core::ffi::c_void, hDC: HDC) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetObjectW(h: *mut core::ffi::c_void, c: i32, pv: *mut core::ffi::c_void) -> i32;
+        fn GetDIBits(
+            hdc: HDC,
+            hbm: HBITMAP,
+            start: u32,
+            cLines: u32,
+            lpvBits: *mut u8,
+            lpbmi: *mut BITMAPINFOHEADER,
+            usage: u32,
+        ) -> i32;
+        fn DeleteObject(ho: *mut core::ffi::c_void) -> i32;
+    }
+
+    let wide = to_wide(raw_path);
+    let mut large: HICON = std::ptr::null_mut();
+    let mut small: HICON = std::ptr::null_mut();
+    let count = unsafe { ExtractIconExW(wide.as_ptr(), icon_index, &mut large, &mut small, 1) };
+    if count == 0 || (large.is_null() && small.is_null()) {
+        return None;
+    }
+
+    let target_icon = if !large.is_null() { large } else { small };
+    let mut info = ICONINFO::default();
+    let ok_info = unsafe { GetIconInfo(target_icon, &mut info) };
+    if ok_info == 0 || info.hbm_color.is_null() {
+        unsafe {
+            if !info.hbm_color.is_null() {
+                DeleteObject(info.hbm_color);
+            }
+            if !info.hbm_mask.is_null() {
+                DeleteObject(info.hbm_mask);
+            }
+            if !large.is_null() {
+                DestroyIcon(large);
+            }
+            if !small.is_null() {
+                DestroyIcon(small);
+            }
+        }
+        return None;
+    }
+
+    let mut bmp = BITMAP::default();
+    let ok_obj = unsafe {
+        GetObjectW(
+            info.hbm_color,
+            std::mem::size_of::<BITMAP>() as i32,
+            &mut bmp as *mut BITMAP as *mut core::ffi::c_void,
+        )
+    };
+
+    let mut result_url = None;
+    if ok_obj != 0 && bmp.bm_width > 0 && bmp.bm_height > 0 && bmp.bm_width <= 256 && bmp.bm_height <= 256 {
+        let w = bmp.bm_width;
+        let h = bmp.bm_height;
+        let pixel_bytes = (w as usize) * (h as usize) * 4;
+        let mut pixels = vec![0u8; pixel_bytes];
+
+        let mut bi = BITMAPINFOHEADER {
+            bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            bi_width: w,
+            bi_height: h,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0, // BI_RGB
+            bi_size_image: pixel_bytes as u32,
+            ..Default::default()
+        };
+
+        let hdc = unsafe { GetDC(std::ptr::null_mut()) };
+        if !hdc.is_null() {
+            let lines = unsafe {
+                GetDIBits(
+                    hdc,
+                    info.hbm_color,
+                    0,
+                    h as u32,
+                    pixels.as_mut_ptr(),
+                    &mut bi,
+                    0, // DIB_RGB_COLORS
+                )
+            };
+            unsafe { ReleaseDC(std::ptr::null_mut(), hdc) };
+
+            if lines > 0 {
+                // Build 54-byte BMP header + 32bpp BGRA pixel buffer
+                let file_size = 54 + pixel_bytes;
+                let mut bmp_bytes = Vec::with_capacity(file_size);
+                bmp_bytes.extend_from_slice(b"BM");
+                bmp_bytes.extend_from_slice(&(file_size as u32).to_le_bytes());
+                bmp_bytes.extend_from_slice(&0u32.to_le_bytes());
+                bmp_bytes.extend_from_slice(&54u32.to_le_bytes());
+                bmp_bytes.extend_from_slice(&(std::mem::size_of::<BITMAPINFOHEADER>() as u32).to_le_bytes());
+                bmp_bytes.extend_from_slice(&w.to_le_bytes());
+                bmp_bytes.extend_from_slice(&h.to_le_bytes());
+                bmp_bytes.extend_from_slice(&1u16.to_le_bytes());
+                bmp_bytes.extend_from_slice(&32u16.to_le_bytes());
+                bmp_bytes.extend_from_slice(&0u32.to_le_bytes());
+                bmp_bytes.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+                bmp_bytes.extend_from_slice(&0i32.to_le_bytes());
+                bmp_bytes.extend_from_slice(&0i32.to_le_bytes());
+                bmp_bytes.extend_from_slice(&0u32.to_le_bytes());
+                bmp_bytes.extend_from_slice(&0u32.to_le_bytes());
+                bmp_bytes.extend_from_slice(&pixels);
+
+                result_url = Some(format!("data:image/bmp;base64,{}", base64_encode(&bmp_bytes)));
+            }
+        }
+    }
+
+    unsafe {
+        if !info.hbm_color.is_null() {
+            DeleteObject(info.hbm_color);
+        }
+        if !info.hbm_mask.is_null() {
+            DeleteObject(info.hbm_mask);
+        }
+        if !large.is_null() {
+            DestroyIcon(large);
+        }
+        if !small.is_null() {
+            DestroyIcon(small);
+        }
+    }
+    result_url
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn extract_icon_data_url(_icon_spec: &str) -> Option<String> {
+    None
+}

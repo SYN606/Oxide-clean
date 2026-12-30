@@ -140,6 +140,62 @@ async function mockInvoke(cmd, args) {
         total_bytes_freed_ever: 0,
         total_files_removed_ever: 0,
       };
+    case 'get_ram_status':
+      return {
+        total_bytes: 16_000_000_000,
+        avail_bytes: 8_500_000_000,
+        used_bytes: 7_500_000_000,
+        memory_load_pct: 47,
+        total_formatted: '14.90 GB',
+        avail_formatted: '7.92 GB',
+        used_formatted: '6.98 GB',
+        pagefile_total_formatted: '4.00 GB',
+        pagefile_avail_formatted: '3.50 GB',
+      };
+    case 'get_running_processes':
+      return [
+        { pid: 1024, name: 'firefox.exe', memory_bytes: 640_000_000, formatted_memory: '610.35 MB', is_protected: false },
+        { pid: 2048, name: 'explorer.exe', memory_bytes: 145_000_000, formatted_memory: '138.28 MB', is_protected: true },
+      ];
+    case 'get_startup_apps':
+      return [];
+    case 'get_services_list':
+      return [];
+    case 'get_network_adapters':
+      return [
+        {
+          name: 'WiFi',
+          description: 'Preview Wi-Fi Adapter',
+          ipv4: '192.168.1.10',
+          gateway: '192.168.1.1',
+          dns_servers: '1.1.1.1',
+          mac: '00-11-22-33-44-55',
+          link_speed: '866.7 Mbps',
+          is_virtual: false,
+        },
+      ];
+    case 'get_system_telemetry':
+      return {
+        cpu_name: 'Preview x86_64 Processor',
+        cpu_cores: 8,
+        cpu_usage_pct: 14.5,
+        ram_usage_pct: 47,
+        ram_used_formatted: '6.98 GB',
+        ram_total_formatted: '14.90 GB',
+        uptime_formatted: '2h 15m',
+        gpu_name: 'Preview GPU',
+        gpu_temp_c: 42,
+        gpu_usage_pct: 8,
+        gpu_vram_used_mb: 512,
+        gpu_vram_total_mb: 4096,
+        thermal_zones: [{ name: 'NVMe SSD', temp_c: 39.0, source: 'Storage SMART' }],
+        thermal_note: null,
+        net_rx_kbps: 12.4,
+        net_tx_kbps: 3.1,
+        net_rx_formatted: '12.4 KB/s',
+        net_tx_formatted: '3.1 KB/s',
+        timestamp_unix: Math.floor(Date.now() / 1000),
+      };
     default:
       return null;
   }

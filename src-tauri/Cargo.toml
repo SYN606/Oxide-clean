@@ -1,6 +1,6 @@
 [package]
 name = "oxide-clean"
-version = "1.5.0"
+version = "1.6.0"
 description = "A fast, lightweight Windows Disk Cleaner built with Rust and Tauri"
 authors = ["syn"]
 edition = "2021"

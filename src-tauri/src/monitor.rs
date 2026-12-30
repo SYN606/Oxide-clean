@@ -1,6 +1,7 @@
 use crate::cleaner::format_bytes;
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +39,7 @@ pub struct MonitorState {
     pub prev_cpu_times: Mutex<Option<(u64, u64, u64)>>,
     pub prev_net_bytes: Mutex<Option<(Instant, u64, u64)>>,
     pub cached_acpi: Mutex<Option<(Instant, Vec<ThermalZoneReading>, Option<String>)>>,
+    pub acpi_refreshing: AtomicBool,
 }
 
 pub fn compute_cpu_usage_pct(prev: (u64, u64, u64), curr: (u64, u64, u64)) -> f32 {
@@ -130,6 +132,26 @@ mod win32_mon {
         fn LoadLibraryW(lpLibFileName: *const u16) -> HMODULE;
         fn GetProcAddress(hModule: HMODULE, lpProcName: *const u8) -> *const core::ffi::c_void;
         fn FreeLibrary(hLibModule: HMODULE) -> i32;
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *const core::ffi::c_void,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn DeviceIoControl(
+            hDevice: *mut core::ffi::c_void,
+            dwIoControlCode: u32,
+            lpInBuffer: *const core::ffi::c_void,
+            nInBufferSize: u32,
+            lpOutBuffer: *mut core::ffi::c_void,
+            nOutBufferSize: u32,
+            lpBytesReturned: *mut u32,
+            lpOverlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -226,15 +248,20 @@ mod win32_mon {
         pub vram_total_mb: Option<u64>,
     }
 
-    pub fn read_nvidia_gpu() -> GpuTelemetry {
-        let empty = GpuTelemetry {
-            name: None,
-            temp_c: None,
-            usage_pct: None,
-            vram_used_mb: None,
-            vram_total_mb: None,
-        };
+    struct NvmlApi {
+        dev: *mut core::ffi::c_void,
+        gpu_name: Option<String>,
+        get_temp: Option<extern "C" fn(*mut core::ffi::c_void, u32, *mut u32) -> i32>,
+        get_util: Option<extern "C" fn(*mut core::ffi::c_void, *mut NvmlUtilization) -> i32>,
+        get_mem: Option<extern "C" fn(*mut core::ffi::c_void, *mut NvmlMemory) -> i32>,
+    }
 
+    unsafe impl Send for NvmlApi {}
+    unsafe impl Sync for NvmlApi {}
+
+    static NVML_CACHE: std::sync::OnceLock<Option<NvmlApi>> = std::sync::OnceLock::new();
+
+    fn init_nvml() -> Option<NvmlApi> {
         let mut h_mod = unsafe { LoadLibraryW(to_wide("nvml.dll").as_ptr()) };
         if h_mod.is_null() {
             h_mod = unsafe {
@@ -244,84 +271,250 @@ mod win32_mon {
             };
         }
         if h_mod.is_null() {
-            return empty;
+            return None;
         }
 
         unsafe {
             let init_ptr = GetProcAddress(h_mod, b"nvmlInit_v2\0".as_ptr());
-            let shutdown_ptr = GetProcAddress(h_mod, b"nvmlShutdown\0".as_ptr());
             let get_handle_ptr = GetProcAddress(h_mod, b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr());
-            let get_name_ptr = GetProcAddress(h_mod, b"nvmlDeviceGetName\0".as_ptr());
-            let get_temp_ptr = GetProcAddress(h_mod, b"nvmlDeviceGetTemperature\0".as_ptr());
-            let get_util_ptr = GetProcAddress(h_mod, b"nvmlDeviceGetUtilizationRates\0".as_ptr());
-            let get_mem_ptr = GetProcAddress(h_mod, b"nvmlDeviceGetMemoryInfo\0".as_ptr());
-
             if init_ptr.is_null() || get_handle_ptr.is_null() {
                 FreeLibrary(h_mod);
-                return empty;
+                return None;
             }
 
             let init: extern "C" fn() -> i32 = std::mem::transmute(init_ptr);
             if init() != 0 {
                 FreeLibrary(h_mod);
-                return empty;
+                return None;
             }
 
             let get_handle: extern "C" fn(u32, *mut *mut core::ffi::c_void) -> i32 =
                 std::mem::transmute(get_handle_ptr);
             let mut dev: *mut core::ffi::c_void = std::ptr::null_mut();
-            let mut out = empty;
-
-            if get_handle(0, &mut dev) == 0 && !dev.is_null() {
-                if !get_name_ptr.is_null() {
-                    let get_name: extern "C" fn(*mut core::ffi::c_void, *mut u8, u32) -> i32 =
-                        std::mem::transmute(get_name_ptr);
-                    let mut buf = [0u8; 96];
-                    if get_name(dev, buf.as_mut_ptr(), buf.len() as u32) == 0 {
-                        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                        out.name = Some(String::from_utf8_lossy(&buf[..len]).to_string());
-                    }
-                }
-                if !get_temp_ptr.is_null() {
-                    let get_temp: extern "C" fn(*mut core::ffi::c_void, u32, *mut u32) -> i32 =
-                        std::mem::transmute(get_temp_ptr);
-                    let mut t = 0u32;
-                    if get_temp(dev, 0, &mut t) == 0 {
-                        out.temp_c = Some(t);
-                    }
-                }
-                if !get_util_ptr.is_null() {
-                    let get_util: extern "C" fn(
-                        *mut core::ffi::c_void,
-                        *mut NvmlUtilization,
-                    ) -> i32 = std::mem::transmute(get_util_ptr);
-                    let mut util = NvmlUtilization { gpu: 0, memory: 0 };
-                    if get_util(dev, &mut util) == 0 {
-                        out.usage_pct = Some(util.gpu);
-                    }
-                }
-                if !get_mem_ptr.is_null() {
-                    let get_mem: extern "C" fn(*mut core::ffi::c_void, *mut NvmlMemory) -> i32 =
-                        std::mem::transmute(get_mem_ptr);
-                    let mut mem = NvmlMemory {
-                        total: 0,
-                        free: 0,
-                        used: 0,
-                    };
-                    if get_mem(dev, &mut mem) == 0 {
-                        out.vram_used_mb = Some(mem.used / (1024 * 1024));
-                        out.vram_total_mb = Some(mem.total / (1024 * 1024));
-                    }
-                }
+            if get_handle(0, &mut dev) != 0 || dev.is_null() {
+                FreeLibrary(h_mod);
+                return None;
             }
 
-            if !shutdown_ptr.is_null() {
-                let shutdown: extern "C" fn() -> i32 = std::mem::transmute(shutdown_ptr);
-                shutdown();
-            }
-            FreeLibrary(h_mod);
-            out
+            let get_name_ptr = GetProcAddress(h_mod, b"nvmlDeviceGetName\0".as_ptr());
+            let gpu_name = if !get_name_ptr.is_null() {
+                let get_name: extern "C" fn(*mut core::ffi::c_void, *mut u8, u32) -> i32 =
+                    std::mem::transmute(get_name_ptr);
+                let mut buf = [0u8; 96];
+                if get_name(dev, buf.as_mut_ptr(), buf.len() as u32) == 0 {
+                    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    Some(String::from_utf8_lossy(&buf[..len]).to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let get_temp_ptr = GetProcAddress(h_mod, b"nvmlDeviceGetTemperature\0".as_ptr());
+            let get_util_ptr = GetProcAddress(h_mod, b"nvmlDeviceGetUtilizationRates\0".as_ptr());
+            let get_mem_ptr = GetProcAddress(h_mod, b"nvmlDeviceGetMemoryInfo\0".as_ptr());
+
+            Some(NvmlApi {
+                dev,
+                gpu_name,
+                get_temp: (!get_temp_ptr.is_null()).then(|| std::mem::transmute(get_temp_ptr)),
+                get_util: (!get_util_ptr.is_null()).then(|| std::mem::transmute(get_util_ptr)),
+                get_mem: (!get_mem_ptr.is_null()).then(|| std::mem::transmute(get_mem_ptr)),
+            })
         }
+    }
+
+    pub fn read_nvidia_gpu() -> GpuTelemetry {
+        let mut out = GpuTelemetry {
+            name: None,
+            temp_c: None,
+            usage_pct: None,
+            vram_used_mb: None,
+            vram_total_mb: None,
+        };
+
+        let Some(api) = NVML_CACHE.get_or_init(init_nvml) else {
+            return out;
+        };
+
+        out.name = api.gpu_name.clone();
+        if let Some(get_temp) = api.get_temp {
+            let mut t = 0u32;
+            if get_temp(api.dev, 0, &mut t) == 0 {
+                out.temp_c = Some(t);
+            }
+        }
+        if let Some(get_util) = api.get_util {
+            let mut util = NvmlUtilization { gpu: 0, memory: 0 };
+            if get_util(api.dev, &mut util) == 0 {
+                out.usage_pct = Some(util.gpu);
+            }
+        }
+        if let Some(get_mem) = api.get_mem {
+            let mut mem = NvmlMemory {
+                total: 0,
+                free: 0,
+                used: 0,
+            };
+            if get_mem(api.dev, &mut mem) == 0 {
+                out.vram_used_mb = Some(mem.used / (1024 * 1024));
+                out.vram_total_mb = Some(mem.total / (1024 * 1024));
+            }
+        }
+        out
+    }
+
+    /// Fast (<2ms) native Win32 NVMe/SSD temperature query via `IOCTL_STORAGE_QUERY_PROPERTY`.
+    pub fn read_nvme_drive_temps() -> Vec<ThermalZoneReading> {
+        const FILE_SHARE_READ_WRITE: u32 = 0x00000003;
+        const OPEN_EXISTING: u32 = 3;
+        const INVALID_HANDLE_VALUE: isize = -1;
+        const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D1400;
+        const STORAGE_DEVICE_PROPERTY: u32 = 0;
+        const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 50;
+
+        #[repr(C)]
+        struct StoragePropertyQuery {
+            property_id: u32,
+            query_type: u32,
+            additional_parameters: [u8; 4],
+        }
+
+        #[repr(C)]
+        #[derive(Default, Copy, Clone)]
+        struct StorageTemperatureInfo {
+            index: u16,
+            temperature: i16,
+            over_threshold: i16,
+            under_threshold: i16,
+            over_threshold_changable: u8,
+            under_threshold_changable: u8,
+            event_generated: u8,
+            reserved0: u8,
+            reserved1: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct StorageTemperatureDataDescriptor {
+            version: u32,
+            size: u32,
+            critical_temperature: i16,
+            warning_temperature: i16,
+            info_count: u16,
+            reserved0: [u8; 2],
+            reserved1: [u32; 2],
+            temperature_info: [StorageTemperatureInfo; 4],
+        }
+
+        #[repr(C)]
+        struct StorageDeviceDescriptorHeader {
+            version: u32,
+            size: u32,
+            device_type: u8,
+            device_type_modifier: u8,
+            removable_media: u8,
+            command_queueing: u8,
+            vendor_id_offset: u32,
+            product_id_offset: u32,
+            product_revision_offset: u32,
+            serial_number_offset: u32,
+            bus_type: u32,
+            raw_properties_length: u32,
+        }
+
+        let mut readings = Vec::new();
+        for idx in 0..8u32 {
+            let path = format!("\\\\.\\PhysicalDrive{}", idx);
+            let wide = to_wide(&path);
+            let h_dev = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    0,
+                    FILE_SHARE_READ_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h_dev.is_null() || h_dev as isize == INVALID_HANDLE_VALUE {
+                continue;
+            }
+
+            let temp_query = StoragePropertyQuery {
+                property_id: STORAGE_DEVICE_TEMPERATURE_PROPERTY,
+                query_type: 0,
+                additional_parameters: [0; 4],
+            };
+            let mut temp_desc = StorageTemperatureDataDescriptor::default();
+            let mut bytes_ret: u32 = 0;
+            let ok_temp = unsafe {
+                DeviceIoControl(
+                    h_dev,
+                    IOCTL_STORAGE_QUERY_PROPERTY,
+                    &temp_query as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<StoragePropertyQuery>() as u32,
+                    &mut temp_desc as *mut _ as *mut core::ffi::c_void,
+                    std::mem::size_of::<StorageTemperatureDataDescriptor>() as u32,
+                    &mut bytes_ret,
+                    std::ptr::null_mut(),
+                )
+            };
+
+            if ok_temp != 0 && temp_desc.info_count > 0 {
+                let t = temp_desc.temperature_info[0].temperature;
+                if t > 5 && t < 120 {
+                    let mut drive_name = format!("Drive #{}", idx);
+                    let dev_query = StoragePropertyQuery {
+                        property_id: STORAGE_DEVICE_PROPERTY,
+                        query_type: 0,
+                        additional_parameters: [0; 4],
+                    };
+                    let mut dev_buf = vec![0u8; 512];
+                    let mut dev_ret: u32 = 0;
+                    let ok_dev = unsafe {
+                        DeviceIoControl(
+                            h_dev,
+                            IOCTL_STORAGE_QUERY_PROPERTY,
+                            &dev_query as *const _ as *const core::ffi::c_void,
+                            std::mem::size_of::<StoragePropertyQuery>() as u32,
+                            dev_buf.as_mut_ptr() as *mut core::ffi::c_void,
+                            dev_buf.len() as u32,
+                            &mut dev_ret,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok_dev != 0 && dev_ret as usize >= std::mem::size_of::<StorageDeviceDescriptorHeader>() {
+                        let hdr = unsafe { &*(dev_buf.as_ptr() as *const StorageDeviceDescriptorHeader) };
+                        let off = hdr.product_id_offset as usize;
+                        if off > 0 && off < dev_buf.len() {
+                            let end = dev_buf[off..]
+                                .iter()
+                                .position(|&b| b == 0)
+                                .map(|p| off + p)
+                                .unwrap_or(dev_buf.len());
+                            let model = String::from_utf8_lossy(&dev_buf[off..end]).trim().to_string();
+                            if !model.is_empty() {
+                                drive_name = format!("{} (SSD/NVMe)", model);
+                            }
+                        }
+                    }
+
+                    readings.push(ThermalZoneReading {
+                        name: drive_name,
+                        temp_c: t as f32,
+                        source: "Native SMART".to_string(),
+                    });
+                }
+            }
+
+            unsafe {
+                CloseHandle(h_dev);
+            }
+        }
+        readings
     }
 
     pub fn read_acpi_thermal_zones() -> (Vec<ThermalZoneReading>, Option<String>) {
@@ -329,15 +522,11 @@ mod win32_mon {
         if !is_admin {
             return (
                 vec![],
-                Some("Run as Administrator to query Windows CPU, NVMe & ACPI thermal sensors.".to_string()),
+                Some("Run as Administrator to query Windows CPU & ACPI thermal sensors.".to_string()),
             );
         }
 
-        // Query multiple Windows sensor sources in one fast PowerShell pass:
-        // 1. LibreHardwareMonitor / OpenHardwareMonitor WMI (if running)
-        // 2. Win32_PerfFormattedData_Counters_ThermalZoneInformation (HighPrecisionTemperature / Temperature)
-        // 3. PhysicalDisk / NVMe StorageReliabilityCounter Temperature
-        // 4. MSAcpi_ThermalZoneTemperature (fallback)
+        // Query WMI hardware & thermal zone sensors (NVMe/SSD is already queried natively in <2ms)
         let ps_cmd = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 foreach ($ns in @('root/LibreHardwareMonitor', 'root/OpenHardwareMonitor')) {
@@ -348,12 +537,6 @@ foreach ($ns in @('root/LibreHardwareMonitor', 'root/OpenHardwareMonitor')) {
 Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation | ForEach-Object {
   $t = if ($_.HighPrecisionTemperature -gt 2000) { [math]::Round(($_.HighPrecisionTemperature - 2732) / 10, 1) } elseif ($_.Temperature -gt 200) { [math]::Round($_.Temperature - 273.15, 1) } else { 0 }
   if ($t -gt 5 -and $t -lt 130) { "TZINFO|$($_.Name)|$t" }
-}
-Get-PhysicalDisk | ForEach-Object {
-  $r = $_ | Get-StorageReliabilityCounter
-  if ($r -and $r.Temperature -gt 5 -and $r.Temperature -lt 120) {
-    "DISK|$($_.FriendlyName)|$($r.Temperature)"
-  }
 }
 Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature | ForEach-Object {
   "ACPI|$($_.InstanceName)|$($_.CurrentTemperature)"
@@ -557,6 +740,9 @@ mod win32_mon {
             vram_total_mb: None,
         }
     }
+    pub fn read_nvme_drive_temps() -> Vec<ThermalZoneReading> {
+        vec![]
+    }
     pub fn read_acpi_thermal_zones() -> (Vec<ThermalZoneReading>, Option<String>) {
         (vec![], Some("Thermal monitoring requires Windows.".to_string()))
     }
@@ -565,14 +751,13 @@ mod win32_mon {
     }
 }
 
-pub fn collect_telemetry(state: &MonitorState) -> SystemTelemetry {
+pub fn collect_telemetry(state: &Arc<MonitorState>) -> SystemTelemetry {
     let cpu_usage_pct = if let Some(curr) = win32_mon::read_system_times() {
         let mut guard = state.prev_cpu_times.lock().unwrap();
         let pct = if let Some(prev) = *guard {
             compute_cpu_usage_pct(prev, curr)
         } else {
-            // Brief 120ms baseline sample on very first poll
-            std::thread::sleep(std::time::Duration::from_millis(120));
+            std::thread::sleep(std::time::Duration::from_millis(100));
             if let Some(curr2) = win32_mon::read_system_times() {
                 let p = compute_cpu_usage_pct(curr, curr2);
                 *guard = Some(curr2);
@@ -589,28 +774,49 @@ pub fn collect_telemetry(state: &MonitorState) -> SystemTelemetry {
     build_telemetry(state, cpu_usage_pct)
 }
 
-fn build_telemetry(state: &MonitorState, cpu_usage_pct: f32) -> SystemTelemetry {
+fn build_telemetry(state: &Arc<MonitorState>, cpu_usage_pct: f32) -> SystemTelemetry {
     let (cpu_name, cpu_cores) = win32_mon::read_cpu_info();
     let (ram_usage_pct, ram_used_formatted, ram_total_formatted, uptime_formatted) =
         win32_mon::read_ram_and_uptime();
     let gpu = win32_mon::read_nvidia_gpu();
 
-    // Cache ACPI PowerShell query for 6 seconds to keep polling ultra-light
-    let (thermal_zones, thermal_note) = {
-        let mut cache = state.cached_acpi.lock().unwrap();
+    // Instant (<2ms) native NVMe/SSD SMART temperatures on every tick
+    let mut thermal_zones = win32_mon::read_nvme_drive_temps();
+
+    // Refresh WMI/LHM sensors asynchronously in the background every 10s so UI polling never blocks
+    let (wmi_zones, thermal_note) = {
+        let cache = state.cached_acpi.lock().unwrap();
         let needs_refresh = match &*cache {
-            Some((ts, _, _)) => ts.elapsed().as_secs() >= 6,
+            Some((ts, _, _)) => ts.elapsed().as_secs() >= 10,
             None => true,
         };
-        if needs_refresh {
-            let (zones, note) = win32_mon::read_acpi_thermal_zones();
-            *cache = Some((Instant::now(), zones.clone(), note.clone()));
-            (zones, note)
-        } else if let Some((_, zones, note)) = &*cache {
+        if needs_refresh && !state.acpi_refreshing.swap(true, Ordering::AcqRel) {
+            let st = Arc::clone(state);
+            std::thread::spawn(move || {
+                let (zones, note) = win32_mon::read_acpi_thermal_zones();
+                {
+                    let mut c = st.cached_acpi.lock().unwrap();
+                    *c = Some((Instant::now(), zones, note));
+                }
+                st.acpi_refreshing.store(false, Ordering::Release);
+            });
+        }
+        if let Some((_, zones, note)) = &*cache {
             (zones.clone(), note.clone())
         } else {
             (vec![], None)
         }
+    };
+
+    for z in wmi_zones {
+        if thermal_zones.is_empty() || (z.temp_c - 27.8).abs() > 0.2 {
+            thermal_zones.push(z);
+        }
+    }
+    let thermal_note = if thermal_zones.is_empty() {
+        thermal_note
+    } else {
+        None
     };
 
     let (net_rx_kbps, net_tx_kbps) = {
