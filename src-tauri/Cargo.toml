@@ -2,7 +2,7 @@
 name = "oxide-clean"
 version = "1.6.0"
 description = "A fast, lightweight Windows Disk Cleaner built with Rust and Tauri"
-authors = ["syn"]
+authors = ["SYN606"]
 edition = "2021"
 
 [lib]

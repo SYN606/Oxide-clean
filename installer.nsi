@@ -5,7 +5,7 @@ OutFile "dist/OxideClean-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\OxideClean"
 InstallDirRegKey HKCU "Software\OxideClean" "InstallDir"
 RequestExecutionLevel user
-SetCompressor /SOLID lzma
+SetCompressor zlib
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "src-tauri/icons/icon.ico"
@@ -22,6 +22,15 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
+
+VIProductVersion "1.6.0.0"
+VIFileVersion "1.6.0.0"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "OxideClean Setup"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "SYN606"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) 2026 SYN606 (Apache-2.0)"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "OxideClean Windows Installer"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "1.6.0.0"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "1.6.0"
 
 Section "OxideClean Core (Required)" SecMain
   SectionIn RO
